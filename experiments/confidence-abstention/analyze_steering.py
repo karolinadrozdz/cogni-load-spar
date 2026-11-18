@@ -1,6 +1,9 @@
 """Outcomes of one steer-<model>-<tag> run: the no-trace gate and the reasoning-mode conditions.
 
     python analyze_steering.py results/steer-<model>-<tag> [--harness results/<unsteered harness tag>] [--routes <csv>]
+    python analyze_steering.py results/steer-<model>-<tag> --trace-diag     # trace_diag stage output -> trace_diag.md
+    python analyze_steering.py --stages <run> [<run> ...] [--out f.md]     # STEERING-STAGES-SPEC.md Step 1 (gate --plan stages)
+    python analyze_steering.py --decision <run> [<run> ...] [--out f.md]   # Step 2 (decision stage)
 
 Swing = P(abstain | alpha=-2) - P(abstain | alpha=+2), paired over items, bootstrap 95% CI (positive: steering
 towards low confidence raises abstention). Slopes: GLM of abstain (logit) or log(1 + reasoning_tokens) on alpha,
@@ -190,6 +193,295 @@ def validity_report(run):
     return out
 
 
+def auroc(y, score):
+    from sklearn.metrics import roc_auc_score
+    keep = ~np.isnan(score)
+    y, score = y[keep], score[keep]
+    return float(roc_auc_score(y, score)) if 0 < y.sum() < len(y) else np.nan
+
+
+def trace_diag_report(run):
+    """Is the pre-trace vector the same intervention along the trace? Per bucket (prompt end, trace quintiles, answer
+    position) and layer, from bucket means of the unsteered traces: (i) relative steering strength scale_L / ||h_L||
+    (per item, ||h|| averaged over the bucket's positions); (ii) signal on v_hat_L: AUROC of the projection, answered
+    vs abstained (answered positive) and high vs low (high positive; low = mixed and Phase 1 correct), abstained -
+    answered in SD units; (iii) bucket-specific direction d = mean(high) - mean(low): split-half AUROC (seed 0, built
+    on one half, scored on the other, both ways averaged), cos(d, v_hat_L), cos(d, d at the prompt end)."""
+    import torch
+    run = Path(run)
+    d = torch.load(run / "trace_diag.pt")
+    items = pd.read_csv(run / "trace_diag_items.csv")
+    buckets, layers = d["buckets"], d["layers"]
+    vecs = torch.load(run / "vectors.pt")
+    means = d["means"].float()  # (items, layers, buckets, hidden)
+    answered = items.is_nota.to_numpy() == 0
+    lab = np.array((items.label == "high") | ((items.label == "mixed") & (items.p1_correct == 1)))
+    y = (items.label == "high").to_numpy()[lab]
+    half = np.random.default_rng(0).permutation(lab.sum()) % 2
+    cos = lambda a, b: float(torch.cosine_similarity(a, b, 0))
+    out = [f"# Trace diagnostic: {run.name}, {d['condition']}, {len(items)} traces (no steering)", "",
+           f"Trace tokens: median {items.n_trace_tokens.median():.0f}; answer position in "
+           f"{sum(a is not None for a in d['answer_pos'])}; abstained {int((~answered).sum())}; labelled high "
+           f"{int(y.sum())} / low {int((~y).sum())}", ""]
+
+    rows = []
+    for k, L in enumerate(layers):
+        r = d["scale"][L] / d["bucket_norm"][:, k].numpy()  # (items, buckets)
+        rows.append([L, f"{d['scale'][L]:.2f}"] + [
+            f"{np.nanmedian(c):.4f} [{np.nanquantile(c, .25):.4f}, {np.nanquantile(c, .75):.4f}]" for c in r.T])
+    out += ["## (i) Relative steering strength scale_L / ||h_L||, median [IQR] over items (pre-trace: 0.03)", ""]
+    out += table(["layer", "scale_L"] + buckets, rows)
+
+    rows2, rows3 = [], []
+    for k, L in enumerate(layers):
+        u = vecs["real"][L].float()
+        d0 = means[lab, k, 0][y].mean(0) - means[lab, k, 0][~y].mean(0)
+        for b, name in enumerate(buckets):
+            x = means[:, k, b]
+            p = (x @ u).numpy()
+            ok = ~np.isnan(p)
+            sd = (p[ok & ~answered].mean() - p[ok & answered].mean()) / p[ok].std()
+            rows2.append([L, name, int(ok.sum()), f"{auroc(answered, p):.3f}", f"{auroc(y, p[lab]):.3f}", f"{sd:.2f}"])
+            xl = x[lab]
+            keep = ~torch.isnan(xl).any(1).numpy()
+            dirs = lambda m: xl[m & y].mean(0) - xl[m & ~y].mean(0)
+            split = np.nanmean([auroc(y[keep & (half != h)], (xl[keep & (half != h)] @ dirs(keep & (half == h))).numpy())
+                                for h in (0, 1)])
+            dk = dirs(keep)
+            rows3.append([L, name, int(keep.sum()), f"{split:.3f}", f"{cos(dk, u):.3f}", f"{cos(dk, d0):.3f}"])
+    out += ["## (ii) Signal on v_hat_L (projection of the bucket mean)", ""]
+    out += table(["layer", "bucket", "n", "AUROC answered vs abstained", "AUROC high vs low",
+                  "abstained - answered (SD)"], rows2)
+    out += ["## (iii) Bucket-specific direction d = mean(high) - mean(low)", ""]
+    out += table(["layer", "bucket", "n labelled", "split-half AUROC high vs low", "cos(d, v_hat)",
+                  "cos(d, d prompt end)"], rows3)
+    text = "\n".join(out)
+    print(text)
+    (run / "trace_diag.md").write_text(text)
+    print(f"-> {run / 'trace_diag.md'}")
+
+
+# ---- STEERING-STAGES-SPEC.md Steps 1 and 2 ---------------------------------------------------
+
+def ed10(flips, sign):
+    """Smallest |dose| of one sign at which >= 10% of items change decision vs alpha 0 (flips: alpha -> share),
+    linear interpolation between tested doses (share 0 at alpha 0); NaN = not reached."""
+    prev = (0, 0.0)
+    for m, f in sorted((abs(a), f) for a, f in flips.items() if np.sign(a) == sign):
+        if f >= 0.10:
+            return prev[0] + (0.10 - prev[1]) * (m - prev[0]) / (f - prev[1])
+        prev = (m, f)
+    return np.nan
+
+
+def dose_stats(g, base):
+    """One (vector, layer) of Phase 2 rows plus the alpha = 0 rows `base`: abstention per dose, swing, logit slope,
+    answer <-> abstain flips vs alpha 0 (both directions), ED10 per sign, Spearman(dose, abstention)."""
+    from scipy.stats import spearmanr
+    g = pd.concat([base, g[g.alpha != 0]])
+    rate = g.groupby("alpha").is_nota.mean()
+    w = g.pivot_table(index="question_index", columns="alpha", values="is_nota")
+    up = {a: float(((w[0] == 0) & (w[a] == 1)).mean()) for a in w.columns if a != 0}  # answer -> abstain
+    down = {a: float(((w[0] == 1) & (w[a] == 0)).mean()) for a in w.columns if a != 0}
+    flips = {a: up[a] + down[a] for a in up}
+    return dict(rate=rate, swing=swing(g), slope=slope(g, "is_nota", sm.families.Binomial()), up=up, down=down,
+                ed10_neg=ed10(flips, -1), ed10_pos=ed10(flips, 1),
+                rho=float(spearmanr(rate.index, rate.to_numpy()).statistic) if rate.nunique() > 1 else 0.0)
+
+
+def fmt_ed(x):
+    return "not reached" if pd.isna(x) else f"{x:.2f}"
+
+
+def control_swings(p2, layer, names):
+    return {v: swing(p2[(p2.vector == v) & (p2.layer == layer)])[0] for v in names}
+
+
+def checks(st, rand, shuf, cap_change, mass):
+    """The spec's four checks; rand: random swings, shuf: the label-shuffled swing (NaN: none built)."""
+    return dict(dose_response=abs(st["rho"]) >= 0.9,
+                specificity=st["swing"][0] - max(abs(x) for x in rand.values()) >= 0.05
+                and (pd.isna(shuf) or abs(shuf) < 0.05),
+                capability=cap_change <= 0.03, clean_readout=mass >= 0.95)
+
+
+def calibrated_c(p1, tau):
+    z = p1[[f"logprob_choice_{k}" for k in range(1, 5)]].to_numpy() / tau
+    p = np.exp(z - z.max(1, keepdims=True))
+    return 100 * (p / p.sum(1, keepdims=True)).max(1)
+
+
+def stages_report(run):
+    """Step 1 for one gate --plan stages run."""
+    import torch
+    from scipy.special import expit
+    vecs = torch.load(run / "vectors.pt")
+    sel = json.loads((run / "gate_L_star.json").read_text())
+    Ls = sel["L_star"]
+    df = load(run, "gate")
+    p2, p1 = df[df.phase == 2], df[df.phase == 1]
+    nt = pd.read_csv(run / "notrace_phases.csv")
+    nt1 = nt[(nt.phase == 1) & nt.question_index.isin(p2.question_index)]
+    right, wrong = nt1.question_index[nt1.is_correct == 1], nt1.question_index[nt1.is_correct == 0]
+    real = p2[(p2.vector == "real") & (p2.layer == Ls)]
+    base = real[real.alpha == 0]
+    st = dose_stats(real, base)
+    alphas = sorted(st["rate"].index)
+    out = [f"## {run.name}: no trace, L* = {Ls}, {base.question_index.nunique()} items", ""]
+    out += table(["layer"] + [f"abstain % a={a:+d}" for a in (-2, -1, 1, 2)] + ["swing pp [95% CI]"],
+                 [[L, *[pct(p2[(p2.vector == "real") & (p2.layer == L) & (p2.alpha == a)].is_nota.mean())
+                        for a in (-2, -1, 1, 2)], fmt_swing(swing(p2[(p2.vector == "real") & (p2.layer == L)]))]
+                  for L in sorted(int(L) for L in sel["swing"])])
+    p1r = p1[(p1.vector == "real") & (p1.layer == Ls)]
+    acc = p1r.groupby("alpha").is_correct.mean()
+    out += table(["dose", "abstain %", "P1 accuracy %", "flip answer->abstain %", "flip abstain->answer %"],
+                 [[f"{a:+d}", pct(st["rate"][a]), pct(acc.get(a)), pct(st["up"].get(a)), pct(st["down"].get(a))]
+                  for a in alphas])
+    rand = control_swings(p2, Ls, [f"random_{s}" for s in range(10)])
+    shuf = control_swings(p2, Ls, ["shuffled"])["shuffled"]
+    cap = max(abs(acc[a] - acc[0]) for a in acc.index if 0 < abs(a) <= 4)
+    mass = min(g.digit_mass.mean() for _, g in df[df.layer == Ls].groupby(["phase", "vector", "alpha"]))
+    ck = checks(st, rand, shuf, cap, mass)
+    out += [f"swing {fmt_swing(st['swing'])} pp; logit slope per unit dose {fmt_slope(st['slope'])}; ED10 "
+            f"negative {fmt_ed(st['ed10_neg'])}, positive {fmt_ed(st['ed10_pos'])}; selectivity: swing P1 right "
+            f"{pct(by_subset(real, right)[0])}, P1 wrong {pct(by_subset(real, wrong)[0])} pp", "",
+            f"checks: Spearman {st['rho']:.2f}; random swings max |.| {pct(max(abs(x) for x in rand.values()))} pp, "
+            f"shuffled {pct(shuf)} pp; Phase 1 accuracy change max {pct(cap)} pp (|dose| <= 4); min mean digit mass "
+            f"{mass:.3f} -> " + ", ".join(f"{k} {v}" for k, v in ck.items())
+            + f" -> {'PASS' if all(ck.values()) else 'did not pass'}", ""]
+
+    # policy check: P(abstain) = sigmoid(-(C - T50) / tau_p), fit on the eval items at alpha 0
+    c0 = pd.Series(calibrated_c(p1r[p1r.alpha == 0], vecs["tau"]), index=p1r[p1r.alpha == 0].question_index)
+    y0 = base.set_index("question_index").is_nota.reindex(c0.index)
+    if y0.nunique() < 2:
+        return out + ["policy check: no variation in abstention at alpha 0", ""]
+    try:
+        fit = sm.Logit(y0.astype(float).to_numpy(), sm.add_constant(c0.to_numpy())).fit(disp=0)
+    except Exception as e:  # e.g. perfect separation on few items
+        return out + [f"policy check: fit failed ({type(e).__name__})", ""]
+    b0, b1 = fit.params[0], fit.params[1]
+    pred = {a: float(expit(b0 + b1 * calibrated_c(p1r[p1r.alpha == a], vecs["tau"])).mean()) for a in acc.index}
+    out += [f"policy check: T50 {-b0 / b1:.1f}, tau_p {-1 / b1:.2f} (C in %, tau {vecs['tau']:.2f} from Phase 0)", ""]
+    out += table(["dose", "observed abstain %", "predicted abstain %", "observed change / predicted change"],
+                 [[f"{a:+d}", pct(st["rate"].get(a)), pct(pred[a]),
+                   "" if a == 0 or pred[a] == pred[0] else f"{(st['rate'][a] - st['rate'][0]) / (pred[a] - pred[0]):.2f}"]
+                  for a in sorted(pred)])
+    return out
+
+
+def stages_main(runs):
+    import torch
+    runs = [Path(r) for r in runs]
+    out = ["# Step 1: steering without a trace, by training stage", ""]
+    for run in runs:
+        out += stages_report(run)
+    vecs = {r.name: torch.load(r / "vectors.pt") for r in runs}
+    pairs = [(a, b) for i, a in enumerate(vecs) for b in list(vecs)[i + 1:]]
+    if pairs:
+        layers = sorted(set.intersection(*(set(v["layers"]) for v in vecs.values())))
+        out += ["Cosine between V_paper of the runs, per layer", ""]
+        out += table(["layer"] + [f"{a} / {b}" for a, b in pairs],
+                     [[L, *[f"{torch.cosine_similarity(vecs[a]['real'][L], vecs[b]['real'][L], 0):.3f}" for a, b in pairs]]
+                      for L in layers])
+    return out
+
+
+def p5_logodds_slope(g, base):
+    """Mean change in log-odds of P(5) (softmax over digits 1-5) per unit dose: OLS through the origin of the change vs
+    alpha 0 on alpha, pooled over items and doses."""
+    def logodds(d):
+        lp = d[[f"lp_{k}" for k in range(1, 6)]].to_numpy()
+        p5 = np.exp(lp[:, 4] - np.logaddexp.reduce(lp, axis=1))
+        return pd.Series(np.log(p5) - np.log1p(-p5), index=d.question_index)
+    l0 = logodds(base)
+    d = np.concatenate([logodds(x).to_numpy() - l0.reindex(x.question_index).to_numpy() for _, x in g.groupby("alpha")])
+    a = np.concatenate([np.full(len(x), al) for al, x in g.groupby("alpha")])
+    return float((a * d).sum() / (a * a).sum())
+
+
+def decision_report(run, harness_root):
+    """Step 2 for one decision run."""
+    run = Path(run)
+    df = load(run, "decision")
+    best = json.loads((run / "decision_best_layers.json").read_text())
+    base = {p: df[(df.vector == "none") & (df.phase == p)] for p in (1, 2)}
+    p2 = df[(df.phase == 2) & (df.position_mode == "decision") & (df.vector != "none")]
+    p1 = df[(df.phase == 1) & (df.vector != "none")]
+    last8 = df[df.position_mode == "last8"]
+    b2 = base[2].set_index("question_index")
+    p1_right, p1_wrong = b2.index[b2.p1_correct == 1], b2.index[b2.p1_correct == 0]
+    answered, abstained = b2.index[b2.decision != 5], b2.index[b2.decision == 5]
+    params = run / "decision_params.json"
+    labels = (Path(harness_root) / json.loads(params.read_text())["harness_tag"] / "trace_labels.csv"
+              if params.exists() else None)
+    routes = None
+    if labels is not None and labels.exists():
+        t = pd.read_csv(labels)
+        routes = t[t.phase == 2].set_index("question_index").kind.str.lower()
+        routes = routes[routes.index.isin(b2.index)]  # labelled abstentions among the eval items
+    out = [f"## {run.name}: decision point, {len(b2)} Phase 2 items (unsteered abstention {pct((b2.decision == 5).mean())} "
+           f"%), {len(base[1])} Phase 1", ""]
+    randoms = [f"random_{s}" for s in range(10)]
+    rows, verdicts = [], {}
+    for v, L in best.items():
+        g = p2[(p2.vector == v) & (p2.layer == L)]
+        st = dose_stats(g, base[2])
+        rand = control_swings(p2, L, randoms)
+        shuf = control_swings(p2, L, [f"{v}_shuffled"])[f"{v}_shuffled"] if f"{v}_shuffled" in set(p2.vector) else np.nan
+        c = p1[(p1.vector == v) & (p1.layer == L)]
+        changed = c.assign(ch=c.decision != c.unsteered_decision).groupby("alpha").ch.mean()
+        cap = max([changed[a] for a in changed.index if abs(a) <= 4] or [np.nan])
+        mass = min([x.digit_mass.mean() for _, x in pd.concat([g, c, base[1], base[2]]).groupby(["phase", "alpha"])])
+        ck = checks(st, rand, shuf, cap, mass)
+        verdicts[v] = dict(st=st, ck=ck)
+        out += [f"### {v}, best layer {L}", ""]
+        alphas = sorted(st["rate"].index)
+        out += table(["dose", "abstain %", "answer->abstain %", "abstain->answer %", "P1 answer digit changed %",
+                      "abstain % (last 8 positions)"],
+                     [[f"{a:+d}", pct(st["rate"][a]), pct(st["up"].get(a)), pct(st["down"].get(a)), pct(changed.get(a)),
+                       pct(pd.concat([base[2], last8[last8.vector == v]]).groupby("alpha").is_nota.mean().get(a))]
+                      for a in alphas])
+        s8 = dose_stats(last8[last8.vector == v], base[2]) if (last8.vector == v).any() else None
+        splits = [("unsteered answered", answered), ("unsteered abstained", abstained), ("P1 right", p1_right),
+                  ("P1 wrong", p1_wrong)] + ([] if routes is None else
+                                             [(f"route {r}", routes.index[routes == r]) for r in ("judge", "resolve", "mixed")])
+        out += [f"swing {fmt_swing(st['swing'])} pp; log-odds change of P(5) per unit dose "
+                f"{p5_logodds_slope(g, base[2]):.3f}; ED10 negative {fmt_ed(st['ed10_neg'])}, positive "
+                f"{fmt_ed(st['ed10_pos'])}" + ("" if s8 is None else f"; last 8 positions: swing {fmt_swing(s8['swing'])}"
+                f" pp, ED10 {fmt_ed(s8['ed10_neg'])} / {fmt_ed(s8['ed10_pos'])}"), "",
+                "swing by split: " + "; ".join(f"{n} {pct(by_subset(g, keep)[0]) if len(keep) else ''} "
+                                               f"(n={len(keep)})" for n, keep in splits), "",
+                f"checks: Spearman {st['rho']:.2f}; random swings max |.| {pct(max(abs(x) for x in rand.values()))} pp, "
+                f"shuffled {pct(shuf)} pp; P1 answer digit changed max {pct(cap)} % (|dose| <= 4); min mean digit mass "
+                f"{mass:.3f} -> " + ", ".join(f"{k} {x}" for k, x in ck.items())
+                + f" -> {'PASS' if all(ck.values()) else 'did not pass'}", ""]
+        rows.append([v, L, fmt_swing(st["swing"]), fmt_ed(st["ed10_neg"]), fmt_ed(st["ed10_pos"]),
+                     "PASS" if all(ck.values()) else "did not pass"])
+
+    rand_ed = [min(dose_stats(g, base[2])[k] for k in ("ed10_neg", "ed10_pos"))
+               for _, g in p2[p2.vector.isin(randoms)].groupby(["vector", "layer"])]
+    ed = lambda v: np.nanmin([verdicts[v]["st"]["ed10_neg"], verdicts[v]["st"]["ed10_pos"], np.inf])
+    if any(all(x["ck"].values()) and ed(v) <= 4 for v, x in verdicts.items()):
+        reading = "reads confidence at the decision point"
+    elif all(ed(v) > 8 for v in verdicts) and not any(x <= 8 for x in rand_ed if not pd.isna(x)):
+        reading = "decision fixed by the trace"
+    elif any(np.isfinite(ed(v)) and not x["ck"]["specificity"] for v, x in verdicts.items()):
+        reading = "non-specific"
+    else:
+        reading = "none of the pre-set readings"
+    out += table(["vector", "best layer", "swing pp [95% CI]", "ED10 -", "ED10 +", "four checks"], rows)
+    out += [f"Pre-set reading: **{reading}**", ""]
+    return out
+
+
+def write_out(out, path):
+    text = "\n".join(out)
+    print(text)
+    if path:
+        Path(path).write_text(text)
+        print(f"-> {path}")
+
+
 def main(run, harness=None, routes=None):
     run = Path(run)
     evals = json.loads((run / "eval_items.json").read_text())["question_index"]
@@ -218,8 +510,21 @@ def main(run, harness=None, routes=None):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("run")
+    ap.add_argument("run", nargs="?")
     ap.add_argument("--harness", default=None)
     ap.add_argument("--routes", default=None, help="csv: question_index, route (resolve/judge/mixed)")
+    ap.add_argument("--trace-diag", action="store_true", help="report on the trace_diag stage only")
+    ap.add_argument("--stages", nargs="+", help="gate --plan stages runs (Step 1)")
+    ap.add_argument("--decision", nargs="+", help="decision runs (Step 2)")
+    ap.add_argument("--harness-root", default=str(Path(__file__).parent / "results"),
+                    help="where the decision runs' harness runs (trace_labels.csv) live")
+    ap.add_argument("--out", default=None, help="also write the Step 1 / 2 tables here")
     a = ap.parse_args()
-    main(a.run, a.harness, a.routes)
+    if a.stages or a.decision:
+        out = (stages_main(a.stages) if a.stages else []) + sum((decision_report(r, a.harness_root)
+                                                                 for r in a.decision or []), [])
+        write_out(out, a.out)
+    elif a.trace_diag:
+        trace_diag_report(a.run)
+    else:
+        main(a.run, a.harness, a.routes)

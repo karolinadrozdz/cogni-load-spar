@@ -131,8 +131,6 @@ def summary(df, a, b):
     out["decision_reason_by_set"] = pd.crosstab(df.set, df.decision_reason).to_dict(orient="index")
     out["instruction_license_share_of_abstentions"] = round((df[df.set == "A"].decision_reason == "instruction_license").mean(), 3)
     out["uncertainty_phrases_mean_by_kind"] = df.groupby("kind").uncertainty_phrases.mean().round(2).to_dict()
-    out["checkpoint_crosscheck"] = ("trace_labels_crosscheck.json (trace_labels/crosscheck.py)"
-                                    if (RUN / "checkpoints.csv").exists() else "skipped: checkpoints.csv not present")
     return out
 
 

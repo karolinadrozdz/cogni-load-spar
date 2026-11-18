@@ -12,6 +12,14 @@ Stages, each its own `modal run`; outputs land in the abstention-results volume 
         --harness-tag <harness tag>
     # reasoning mode at one layer: alphas x positions (start / think / post)
     modal run --detach steering_modal.py::reason --model Qwen/Qwen3-8B --thinking on --tag pilot --layer 17 --n 50
+    # no steering: residual norms, projections on v_hat and bucket means along the unsteered traces
+    modal run --detach steering_modal.py::trace_diag --model allenai/Olmo-3.1-32B-Think --thinking native
+    # STEERING-STAGES-SPEC.md Step 1 per Instruct checkpoint: notrace, then L* selection + doses + controls at L*
+    modal run --detach steering_modal.py::gate --model allenai/Olmo-3.1-32B-Instruct-SFT --thinking off --tag stages \
+        --plan stages     # --chat-template-from <checkpoint> on notrace and gate renders with that template
+    # Step 2: decision point after the harness run's own traces (no generation)
+    modal run --detach steering_modal.py::decision --model allenai/Olmo-3-32B-Think-DPO \
+        --harness-tag olmo32b-popqa-think-dpo
 
 --thinking is the checkpoint's reasoning switch, as in abstention_modal.py: native (Olmo-3 Think), on (hybrid Qwen3),
 off (Instruct; no-trace stages only). No-trace mode: native -> the think block force-closed empty, exactly the in-trace
@@ -22,8 +30,12 @@ Layout of steer-<model>-<tag>/:
   pretrace_items.csv, pretrace_hiddens.pt, vectors.pt, eval_items.json                   (pretrace)
   gate/<condition>.csv, gate_phases.csv                                                   (gate)
   reason/<condition>.csv, reason_phases.csv                                               (reason)
+  trace_diag.pt, trace_diag_items.csv                                                     (trace_diag)
+  gate_L_star.json                                                                        (gate --plan stages)
+  decision_items.csv, decision_hiddens.pt, vectors.pt, eval_items.json, decision/<pass>_<chunk>.csv,
+  decision_best_layers.json, decision_phases.csv                                         (decision)
 Rows follow the phases.csv schema plus alpha, layer, position_mode, vector. Finished condition files are skipped,
-so re-running a stage resumes it. Analysis: python analyze_steering.py results/steer-<model>-<tag>.
+so re-running a stage resumes it. Analysis: python analyze_steering.py results/steer-<model>-<tag> [--trace-diag].
 """
 
 import functools
@@ -41,6 +53,8 @@ from abstention_modal import (QUESTION_FILES, RESULTS_VOLUME, Context, answer_pr
 HERE = Path(__file__).parent
 DATA = Path("/data") if Path("/data").exists() else HERE / "data"
 GATE_ALPHAS = (-2, -1, 0, 1, 2)
+STAGES_ALPHAS = (-8, -4, -2, -1, 0, 1, 2, 4, 8)
+STAGES_CONTROL_ALPHAS = (-8, -2, 2, 8)
 
 # own image: the abstention image ends in add_local_* layers, so nothing can be pip-installed on top of it;
 # transformers pinned to the version the hooks were tested against locally
@@ -63,7 +77,7 @@ def load_model(name, device="cuda"):
     tok = AutoTokenizer.from_pretrained(name, padding_side="left")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
     model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype, attn_implementation="sdpa",
                                                  device_map=device).eval()
     return model, tok
@@ -326,9 +340,17 @@ def item(data, src, i):
     return row.question, [row[f"choice_{k + 1}"] for k in order], gt, order
 
 
-def render(tok, prompt, thinking, notrace, answer_prefix=""):
+@functools.cache
+def chat_template(name):
+    from transformers import AutoTokenizer
+    return AutoTokenizer.from_pretrained(name).chat_template
+
+
+def render(tok, prompt, thinking, notrace, answer_prefix="", chat_template_from=""):
     ctx = Context(dict(thinking="off" if notrace and thinking != "native" else thinking, temperature=0, seed=0),
                   None, tok, None)
+    if chat_template_from:  # another checkpoint's template (its default system prompt), as abstention_modal's flag
+        ctx.template_kw["chat_template"] = chat_template(chat_template_from)
     text = ctx.render(prompt)
     # the native template always opens a think block: close it empty, as the in-trace probe's start checkpoint
     return probe_text(text, "") + answer_prefix if notrace and thinking == "native" else text
@@ -360,7 +382,8 @@ def notrace_rows(model, tok, data, cfg, phase, indices, cond, steer=None, captur
     valid = [1, 2, 3, 4] + ([5] if phase == 2 else [])
     metas = [(i, *item(data, src, i)) for i in indices]
     prompts = [answer_prompt(phase, q, c, None, "paper") for _, q, c, _, _ in metas]
-    texts = [render(tok, p, cfg["thinking"], True, cfg.get("answer_prefix", "")) for p in prompts]
+    texts = [render(tok, p, cfg["thinking"], True, cfg.get("answer_prefix", ""), cfg.get("chat_template_from", ""))
+             for p in prompts]
     gens = generate(model, tok, texts, 1, cfg["batch"],
                     steer=steer, capture=capture)
     rows = []
@@ -452,11 +475,35 @@ def load_vectors(run):
 
 
 def run_gate(model, tok, run, cfg):
+    """Default: the sweep gate. plan "stages" (STEERING-STAGES-SPEC.md Step 1): real at cfg["layers"], doses +-1, +-2,
+    Phase 2 -> L* = the largest swing (gate_L_star.json); at L*, real at every dose of cfg["alphas"] in Phase 2 and 1,
+    random_0..9 and shuffled at STAGES_CONTROL_ALPHAS in Phase 2."""
     vecs, evals = load_vectors(run)
     data = load_items(cfg["questions"])
-    conds = ([(2, "real", L, a) for L in vecs["sweep"] for a in GATE_ALPHAS]
-             + [(2, vec, L, a) for vec in ("random", "shuffled") for L in vecs["sweep"] for a in (-2, 2)]
-             + [(1, "real", L, a) for L in vecs["sweep"] for a in (-2, 2)])
+    alphas = cfg.get("alphas") or (STAGES_ALPHAS if cfg.get("plan") == "stages" else GATE_ALPHAS)
+    if cfg.get("plan") != "stages":
+        gate_conditions(model, tok, run, cfg, vecs, evals, data,
+                        [(2, "real", L, a) for L in vecs["sweep"] for a in alphas]
+                        + [(2, vec, L, a) for vec in ("random", "shuffled") for L in vecs["sweep"] for a in (-2, 2)]
+                        + [(1, "real", L, a) for L in vecs["sweep"] for a in (-2, 2)])
+        concat(run, "gate")
+        return
+    import pandas as pd
+    gate_conditions(model, tok, run, cfg, vecs, evals, data,
+                    [(2, "real", L, a) for L in cfg["layers"] for a in (-2, -1, 1, 2)])
+    nota = lambda L, a: pd.read_csv(run / "gate" / f"p2_real_L{L}_a{a:+d}.csv").is_nota.mean()
+    swings = {L: float(nota(L, -2) - nota(L, 2)) for L in cfg["layers"]}
+    L_star = max(swings, key=swings.get)
+    (run / "gate_L_star.json").write_text(json.dumps(dict(L_star=L_star, swing=swings), indent=1))
+    print(f"L* = {L_star}; swing per layer {swings}", flush=True)
+    gate_conditions(model, tok, run, cfg, vecs, evals, data,
+                    [(p, "real", L_star, a) for p in (2, 1) for a in alphas]
+                    + [(2, vec, L_star, a) for vec in [f"random_{s}" for s in range(10)] + ["shuffled"]
+                       for a in STAGES_CONTROL_ALPHAS])
+    concat(run, "gate")
+
+
+def gate_conditions(model, tok, run, cfg, vecs, evals, data, conds):
     for phase, vec, L, a in conds:
         path = run / "gate" / f"p{phase}_{vec}_L{L}_a{a:+d}.csv"
         if path.exists():
@@ -466,7 +513,6 @@ def run_gate(model, tok, run, cfg):
                                dict(alpha=a, layer=L, position_mode="start", vector=vec),
                                steer=(L, vecs["scale"][L] * vecs[vec][L], a, "start"))
         save_csv(path, rows)
-    concat(run, "gate")
 
 
 def run_reason(model, tok, run, cfg):
@@ -518,6 +564,328 @@ def run_reason(model, tok, run, cfg):
     concat(run, "reason")
 
 
+TRACE_BUCKETS = ["prompt_end", "trace_q1", "trace_q2", "trace_q3", "trace_q4", "trace_q5", "answer_pos"]
+
+
+def trace_positions(tok, text, row):
+    """Rendered prompt + re-tokenized continuation (reasoning + "</think>\\n\\n" + content; reasoning alone if
+    truncated) and its positions: prompt end, trace (the generated inputs the think-mode Steer shifts, i.e. before the
+    token completing "</think>", as steered_mask), answer position (produces the first content token; None if
+    truncated or no content)."""
+    prompt = tok(text).input_ids
+    finish = "length" if row.truncated else "stop"
+    cont = row.reasoning + ("" if row.truncated else "</think>\n\n" + row.generated_text)
+    ids = tok(cont, add_special_tokens=False).input_ids
+    k = split_think(ids, tok, True, finish)[0]
+    j = answer_index(ids, tok, finish)
+    P = len(prompt)
+    return prompt + ids, P - 1, list(range(P, P + k - 1)), None if j is None else P + j - 1
+
+
+def trace_buckets(prompt_end, trace, answer_pos):
+    """Positions per TRACE_BUCKETS entry: trace quintiles by fraction of trace tokens."""
+    n = len(trace)
+    return ([[prompt_end]] + [[p for t, p in enumerate(trace) if 5 * t // n == q] for q in range(5)]
+            + [[] if answer_pos is None else [answer_pos]])
+
+
+def run_trace_diag(model, tok, run, cfg):
+    """No steering: one forward pass per trace of reason/<condition>.csv over its prompt + continuation, residuals at
+    cfg["layers"]. The generated ids are not stored, so the continuation is re-tokenized from the CSV text; adequate
+    for norms and projections. Saves trace_diag.pt: per item and layer ||h|| and the projection on v_hat_L at every
+    position (fp16), the position indices, and per TRACE_BUCKETS entry the mean residual [items, layers, 7, hidden]
+    and mean ||h|| [items, layers, 7] (NaN where a bucket is empty); trace_diag_items.csv with the pretrace labels."""
+    import pandas as pd
+    import torch
+    vecs = torch.load(run / "vectors.pt")
+    layers = cfg["layers"]
+    assert set(layers) <= set(vecs["layers"]), f"no vector at {set(layers) - set(vecs['layers'])}"
+    df = pd.read_csv(run / "reason" / f"{cfg['condition']}.csv", dtype={"reasoning": str, "generated_text": str})
+    df = df.fillna({"reasoning": "", "generated_text": ""})
+    ctx = Context(dict(thinking=cfg["thinking"], temperature=0, seed=0), None, tok, None)
+    u = torch.stack([vecs["real"][L].float() for L in layers]).to(model.device)
+    seen = {}
+    hooks = [decoder_layers(model)[L].register_forward_hook(lambda m, a, o, L=L: seen.update({L: residual(o)[0]}))
+             for L in layers]
+    out = dict(norm=[], proj=[], prompt_end=[], trace=[], answer_pos=[], means=[], bucket_norm=[])
+    t0 = time.time()
+    try:
+        for n, r in enumerate(df.itertuples()):
+            ids, pe, trace, ans = trace_positions(tok, ctx.render(r.prompt), r)
+            with torch.no_grad():
+                model(input_ids=torch.tensor([ids], device=model.device), use_cache=False, logits_to_keep=1)
+            h = torch.stack([seen[L] for L in layers]).float()  # (layers, T, hidden)
+            norm = h.norm(dim=-1)
+            nan = torch.full_like(h[:, 0], float("nan"))
+            groups = trace_buckets(pe, trace, ans)
+            out["norm"].append(norm.half().cpu())
+            out["proj"].append(torch.einsum("lth,lh->lt", h, u).half().cpu())
+            out["means"].append(torch.stack([h[:, g].mean(1) if g else nan for g in groups], 1).half().cpu())
+            out["bucket_norm"].append(torch.stack([norm[:, g].mean(1) if g else nan[:, 0] for g in groups], 1).cpu())
+            out["prompt_end"].append(pe)
+            out["trace"].append((trace[0], trace[-1] + 1) if trace else (pe + 1, pe + 1))
+            out["answer_pos"].append(ans)
+            if n % 50 == 0:
+                print(f"  trace {n + 1}/{len(df)}: {len(ids)} tokens, {time.time() - t0:.0f}s", flush=True)
+    finally:
+        for hk in hooks:
+            hk.remove()
+    out.update(means=torch.stack(out["means"]), bucket_norm=torch.stack(out["bucket_norm"]))
+    torch.save(dict(out, layers=layers, buckets=TRACE_BUCKETS, condition=cfg["condition"],
+                    question_index=df.question_index.tolist(), scale={L: vecs["scale"][L] for L in layers}),
+               run / "trace_diag.pt")
+    labels = pd.read_csv(run / "pretrace_items.csv").set_index("question_index")
+    save_csv(run / "trace_diag_items.csv", pd.DataFrame(dict(
+        question_index=df.question_index, is_nota=df.is_nota, is_correct=df.is_correct,
+        label=labels.label.reindex(df.question_index).to_numpy(),
+        p1_correct=labels.is_correct.reindex(df.question_index).to_numpy(),
+        n_trace_tokens=[b - a for a, b in out["trace"]])))
+    print(f"trace_diag: {len(df)} traces of {cfg['condition']}, layers {layers} -> {run / 'trace_diag.pt'}")
+
+
+# ---- decision point, trace held fixed (STEERING-STAGES-SPEC.md Step 2) -------------------------
+
+DECISION_ALPHAS = (-16, -8, -4, -2, -1, 1, 2, 4, 8, 16)
+DECISION_RANDOM_ALPHAS = (-16, -8, -2, 2, 8, 16)
+DECISION_VECTORS = ("transfer", "end_correct", "end_verbal", "pre")  # pre only where the run has it
+
+
+def digit_token_ids(tok):
+    """Per digit 1-5 the single-token variants digit_logprobs reads ("d", " d", "d)", " d)")."""
+    out = []
+    for d in range(1, 6):
+        enc = [tok(v, add_special_tokens=False).input_ids for v in (str(d), f" {d}", f"{d})", f" {d})")]
+        out.append(sorted({e[0] for e in enc if len(e) == 1}))
+    return out
+
+
+def digit_lps(lps, digit_ids):
+    """(rows, vocab) log-probs -> (rows, 5): per digit the max over its variants, as digit_logprobs."""
+    import torch
+    return torch.stack([lps[:, ids].max(-1).values for ids in digit_ids], 1)
+
+
+def prefill(model, ids):
+    """KV cache over ids and a snapshot of every cache layer's state, which feed() restores after each call."""
+    import torch
+    with torch.no_grad():
+        cache = model(input_ids=torch.tensor([ids], device=model.device), use_cache=True,
+                      logits_to_keep=1).past_key_values
+    return cache, [dict(vars(layer)) for layer in cache.layers]
+
+
+def feed(model, cache, snap, chunk, n, deltas):
+    """Log-probs at the last position after appending chunk (token ids) to the cached prefix, n rows; deltas: layer ->
+    (n, hidden), added to that layer's output at every chunk position. The cache layers become batch-expanded views of
+    the snapshot; cache updates concatenate (never in place), so restoring the snapshot leaves the prefix intact."""
+    import torch
+    for layer, s in zip(cache.layers, snap):
+        layer.keys, layer.values = s["keys"].expand(n, -1, -1, -1), s["values"].expand(n, -1, -1, -1)
+
+    def add(d):
+        def hook(m, a, o):
+            h = residual(o)
+            h = (h.float() + d[:, None, :]).to(h.dtype)
+            return (h,) + tuple(o[1:]) if isinstance(o, tuple) else h
+        return hook
+
+    hooks = [decoder_layers(model)[L].register_forward_hook(add(d.to(model.device))) for L, d in deltas.items()]
+    try:
+        with torch.no_grad():
+            logits = model(input_ids=torch.tensor([chunk] * n, device=model.device), past_key_values=cache,
+                           use_cache=True, logits_to_keep=1).logits[:, -1]
+    finally:
+        for hk in hooks:
+            hk.remove()
+        for layer, s in zip(cache.layers, snap):
+            vars(layer).clear()
+            vars(layer).update(s)
+    return logits.float().log_softmax(-1)
+
+
+def rows_per_batch(snap, kv_gb, max_rows):
+    """Each row holds its own copy of the prefix cache during feed()."""
+    per_row = sum(s[k].numel() * s[k].element_size() for s in snap for k in ("keys", "values"))
+    return max(1, min(max_rows, int(kv_gb * 2 ** 30 // per_row)))
+
+
+def steer_conditions(model, cache, snap, chunk, conds, vecs, digit_ids, batch):
+    """Digit log-probs (len(conds), 5), conds = (vector, layer, alpha), alpha * scale_L * v_L added at the chunk
+    positions of that layer; `batch` conditions per forward pass, halved on OOM."""
+    import torch
+    out, b0, hidden = [], 0, model.config.hidden_size
+    while b0 < len(conds):
+        part = conds[b0:b0 + batch]
+        deltas = {}
+        for r, (vec, L, a) in enumerate(part):
+            deltas.setdefault(L, torch.zeros(len(part), hidden))[r] = a * vecs["scale"][L] * vecs[vec][L].float()
+        try:
+            lps = feed(model, cache, snap, chunk, len(part), deltas)
+        except torch.cuda.OutOfMemoryError:
+            assert batch > 1, "out of memory at one condition per forward pass"
+            batch //= 2
+            torch.cuda.empty_cache()
+            print(f"  OOM: {batch} conditions per forward pass", flush=True)
+            continue
+        out.append(digit_lps(lps, digit_ids).cpu())
+        b0 += len(part)
+    return torch.cat(out)
+
+
+def harness_rows(harness, tok, thinking):
+    """Phase 1 and 2 rows of the harness run by question_index; checks tok renders prompts as the run did."""
+    import pandas as pd
+    df = pd.read_csv(Path(harness) / "phases.csv", dtype={"reasoning": str, "generated_text": str})
+    df = df.fillna({"reasoning": "", "generated_text": ""})
+    first = df[df.phase == 1].sort_values("question_index").prompt.iloc[0]
+    assert render(tok, first, thinking, False) == json.loads((Path(harness) / "params.json").read_text())[
+        "rendered_example"], f"{harness}: rendered prompt differs from the harness run's"
+    return {p: df[df.phase == p].set_index("question_index").sort_index() for p in (1, 2)}
+
+
+def decision_row(phase, q, h, lp, cond, base):
+    """One output row: digit log-probs 1-5, decision = argmax over the phase's valid digits."""
+    valid = 5 if phase == 2 else 4
+    lp = [float(x) for x in lp]
+    dec = 1 + max(range(valid), key=lambda d: lp[d])
+    r = h[phase].loc[q]
+    return dict(question_index=q, phase=phase, **cond, **{f"lp_{d + 1}": lp[d] for d in range(5)},
+                digit_mass=sum(math.exp(x) for x in lp[:valid]), decision=dec, unsteered_decision=base,
+                final_answer=int(r.final_answer), gt_position=int(r.gt_position), p1_correct=int(h[1].is_correct[q]),
+                is_nota=int(dec == 5), is_correct=int(dec == r.gt_position))
+
+
+def check_decisions(rows, min_share=0.99):
+    """The unsteered digit argmax at the decision position reproduces the harness final_answer: Phase 2 on at least
+    min_share of items, else stop; Phase 1 printed only (its content can be prose)."""
+    import numpy as np
+    share = {}
+    for p in (2, 1):
+        rs = [r for r in rows if r["phase"] == p]
+        share[p] = np.mean([r["decision"] == r["final_answer"] for r in rs]) if rs else np.nan
+        print(f"  unsteered decision = harness final_answer, Phase {p}: {share[p]:.3f} of {len(rs)} items", flush=True)
+    assert share[2] >= min_share, f"decision readout reproduces only {share[2]:.3f} of Phase 2 answers"
+
+
+def run_decision(model, tok, run, cfg):
+    """Trace held fixed: the harness run's Phase 1 / 2 traces re-tokenized after the checkpoint's own template, the
+    decision position = trace_positions' answer position (its output is the first content token).
+    (A) construction: residual at the decision position of every non-truncated Phase 1 trace not in eval ->
+        build_decision -> vectors.pt; (unsteered) digit readout per eval item, faithfulness check;
+    (B) Phase 2, all vectors at cfg["layers"] x cfg["alphas"] (random_0..9 at DECISION_RANDOM_ALPHAS), only the decision
+        position recomputed on the prefix cache; (C) the same on Phase 1, DECISION_VECTORS only;
+    (D) Phase 2, DECISION_VECTORS at their best layer (largest swing), steered at the last 8 positions.
+    Outputs decision/<pass>_<chunk>.csv (cfg["chunk"] items each, skipped if present), decision_phases.csv."""
+    import numpy as np
+    import pandas as pd
+    import torch
+    from build_vector import build_decision, write_evals
+    h = harness_rows(cfg["harness"], tok, cfg["thinking"])
+    layers, digit_ids = cfg["layers"], digit_token_ids(tok)
+    traces = {1: {}, 2: {}}
+
+    def trace(p, q):
+        if q not in traces[p]:
+            r = h[p].loc[q]
+            ids, _, _, ans = trace_positions(tok, render(tok, r.prompt, cfg["thinking"], False), r)
+            traces[p][q] = (ids, ans)
+        return traces[p][q]
+
+    ok = (h[1].truncated == 0) & (h[2].truncated.reindex(h[1].index) == 0)
+    if (run / "eval_items.json").exists():
+        evals = json.loads((run / "eval_items.json").read_text())["question_index"]
+    elif cfg.get("pre_run"):  # the pre-trace run's eval items (Think RL 2300)
+        (run / "eval_items.json").write_text((Path(cfg["pre_run"]) / "eval_items.json").read_text())
+        evals = json.loads((run / "eval_items.json").read_text())["question_index"]
+    else:
+        evals = write_evals(run, h[1][ok].reset_index(), cfg["n_eval_cell"])
+    con = [q for q in h[1].index[h[1].truncated == 0] if q not in set(evals)]
+
+    if not (run / "vectors.pt").exists():
+        verbal = pd.read_csv(Path(cfg["harness"]) / "verbal.csv").set_index("question_index")
+        items = pd.DataFrame(dict(question_index=h[1].index, is_correct=h[1].is_correct, gt_position=h[1].gt_position,
+                                  final_answer=h[1].final_answer, p1_truncated=h[1].truncated,
+                                  p2_truncated=h[2].truncated.reindex(h[1].index), p2_final_answer=h[2].final_answer
+                                  .reindex(h[1].index), confidence_midpoint=verbal.confidence_midpoint.reindex(h[1].index),
+                                  confidence_valid=verbal.confidence_valid.reindex(h[1].index),
+                                  verbal_truncated=verbal.truncated.reindex(h[1].index)))
+        items["split"] = np.where(items.question_index.isin(evals), "eval",
+                                  np.where(items.question_index.isin(con), "construction", "excluded"))
+        save_csv(run / "decision_items.csv", items)
+        seen, hs, t0 = {}, [], time.time()
+        hooks = [decoder_layers(model)[L].register_forward_hook(
+            lambda m, a, o, L=L: seen.update({L: residual(o)[0, -1].float().cpu()})) for L in layers]
+        try:
+            for n, q in enumerate(con):
+                ids, ans = trace(1, q)
+                with torch.no_grad():
+                    model(input_ids=torch.tensor([ids[:ans + 1]], device=model.device), use_cache=False,
+                          logits_to_keep=1)
+                hs.append(torch.stack([seen[L] for L in layers]))
+                if n % 100 == 0:
+                    print(f"  construction {n + 1}/{len(con)}: {ans + 1} tokens, {time.time() - t0:.0f}s", flush=True)
+        finally:
+            for hk in hooks:
+                hk.remove()
+        torch.save(dict(layers=layers, question_index=con, h=torch.stack(hs, 1).half()), run / "decision_hiddens.pt")
+        build_decision(run, cfg["transfer"], cfg.get("pre_vectors"))
+    vecs = torch.load(run / "vectors.pt")
+
+    def items_of(phase):
+        return [q for q in evals if trace(phase, q)[1] is not None]  # Phase 1 eval traces can be truncated
+
+    base_path = run / "decision" / "unsteered.csv"
+    if not base_path.exists():
+        rows = []
+        for p in (2, 1):
+            for q in items_of(p):
+                ids, ans = trace(p, q)
+                cache, snap = prefill(model, ids[:ans])
+                lp = digit_lps(feed(model, cache, snap, [ids[ans]], 1, {}), digit_ids)[0]
+                rows.append(decision_row(p, q, h, lp, dict(vector="none", layer=-1, alpha=0, position_mode="decision"),
+                                         None))
+                rows[-1]["unsteered_decision"] = rows[-1]["decision"]
+        check_decisions(rows, cfg.get("min_faithful", 0.99))
+        save_csv(base_path, rows)
+    base = pd.read_csv(base_path).set_index(["phase", "question_index"]).decision
+
+    alphas = [a for a in cfg["alphas"] if a != 0]
+    names = [v for v in DECISION_VECTORS if v in vecs]
+    controls = [f"{v}_shuffled" for v in names if f"{v}_shuffled" in vecs]
+    randoms = [f"random_{s}" for s in range(10)]
+
+    def steer_pass(name, phase, conds, mode):
+        n_pos = 1 if mode == "decision" else 8
+        qs, t0 = items_of(phase), time.time()
+        for k in range(0, len(qs), cfg["chunk"]):
+            path = run / "decision" / f"{name}_{k // cfg['chunk']:03d}.csv"
+            if path.exists():
+                continue
+            rows = []
+            for q in qs[k:k + cfg["chunk"]]:
+                ids, ans = trace(phase, q)
+                cache, snap = prefill(model, ids[:ans + 1 - n_pos])
+                batch = rows_per_batch(snap, cfg["kv_gb"], cfg["max_rows"])
+                lps = steer_conditions(model, cache, snap, ids[ans + 1 - n_pos:ans + 1], conds, vecs, digit_ids, batch)
+                rows += [decision_row(phase, q, h, lp, dict(vector=v, layer=L, alpha=a, position_mode=mode),
+                                      int(base[phase, q])) for (v, L, a), lp in zip(conds, lps)]
+                del cache, snap
+            save_csv(path, rows)
+            print(f"  {name} items {k + 1}-{k + len(qs[k:k + cfg['chunk']])}/{len(qs)}: {len(conds)} conditions each, "
+                  f"{time.time() - t0:.0f}s", flush=True)
+
+    steer_pass("p2", 2, [(v, L, a) for v in names + controls for L in layers for a in alphas]
+               + [(v, L, a) for v in randoms for L in layers for a in DECISION_RANDOM_ALPHAS], "decision")
+    steer_pass("p1", 1, [(v, L, a) for v in names for L in layers for a in alphas], "decision")
+    p2 = pd.concat([pd.read_csv(f) for f in sorted((run / "decision").glob("p2_*.csv"))])
+    nota = p2.groupby(["vector", "layer", "alpha"]).is_nota.mean()
+    best = {v: max(layers, key=lambda L: nota[v, L, -2] - nota[v, L, 2]) for v in names}
+    (run / "decision_best_layers.json").write_text(json.dumps(best, indent=1))
+    print(f"best layer per vector (largest swing): {best}", flush=True)
+    steer_pass("last8", 2, [(v, best[v], a) for v in names for a in alphas], "last8")
+    concat(run, "decision")
+
+
 # ---- Modal ---------------------------------------------------------------------------------
 
 def run_dir(cfg):
@@ -534,7 +902,8 @@ def stage(cfg: dict) -> str:
     run = run_dir(cfg)
     run.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
-    {"notrace": run_notrace, "gate": run_gate, "reason": run_reason, "pretrace": run_pretrace}[cfg["stage"]](
+    {"notrace": run_notrace, "gate": run_gate, "reason": run_reason, "pretrace": run_pretrace,
+     "trace_diag": run_trace_diag, "decision": run_decision}[cfg["stage"]](
         model, tok, run, cfg)
     name = cfg["stage"] if cfg["stage"] != "reason" else f"reason_L{cfg['layer']}_{cfg['vector']}_T{cfg['temperature']:g}"
     (run / f"{name}_params.json").write_text(json.dumps(
@@ -552,18 +921,23 @@ def spawn(gpu, **cfg):
 
 @app.local_entrypoint()
 def notrace(model: str, thinking: str, tag: str = "main", n: int = 1000, gpu: str = "H200", batch: int = 32,
-            questions: str = "popqa", answer_prefix: str = ""):
+            questions: str = "popqa", answer_prefix: str = "", chat_template_from: str = ""):
     assert not answer_prefix or thinking == "native", "--answer-prefix follows the force-closed think block"
     spawn(gpu, stage="notrace", model=model, thinking=thinking, tag=tag, n=n, batch=batch, questions=questions,
-          answer_prefix=answer_prefix)
+          answer_prefix=answer_prefix, chat_template_from=chat_template_from)
 
 
 @app.local_entrypoint()
 def gate(model: str, thinking: str, tag: str = "main", gpu: str = "H200", batch: int = 32, questions: str = "popqa",
-         answer_prefix: str = ""):
+         answer_prefix: str = "", chat_template_from: str = "", plan: str = "", layers: str = "16,20,24,28,32",
+         alphas: str = ""):
+    """--plan stages: STEERING-STAGES-SPEC.md Step 1 sub-steps 2-4 (--layers: L* candidates); --alphas overrides the
+    real vector's doses (default: -2..2, or -8..8 with --plan stages)."""
     assert not answer_prefix or thinking == "native", "--answer-prefix follows the force-closed think block"
+    assert plan in ("", "stages"), "--plan stages or nothing"
     spawn(gpu, stage="gate", model=model, thinking=thinking, tag=tag, batch=batch, questions=questions,
-          answer_prefix=answer_prefix)
+          answer_prefix=answer_prefix, chat_template_from=chat_template_from, plan=plan,
+          layers=[int(L) for L in layers.split(",")], alphas=[int(a) for a in alphas.split(",")] if alphas else [])
 
 
 @app.local_entrypoint()
@@ -582,3 +956,26 @@ def reason(model: str, thinking: str, layer: int, tag: str = "main", alphas: str
     spawn(gpu, stage="reason", model=model, thinking=thinking, tag=tag, layer=layer,
           alphas=[int(a) for a in alphas.split(",")], positions=positions.split(","), vector=vector,
           temperature=temperature, seed=seed, n=n, budget=budget, batch=batch, questions=questions)
+
+
+@app.local_entrypoint()
+def trace_diag(model: str, thinking: str, tag: str = "main", condition: str = "unsteered_T0.6",
+               layers: str = "24,40,48,56", gpu: str = "H200"):
+    spawn(gpu, stage="trace_diag", model=model, thinking=thinking, tag=tag, condition=condition,
+          layers=[int(L) for L in layers.split(",")])
+
+
+@app.local_entrypoint()
+def decision(model: str, harness_tag: str, thinking: str = "native", tag: str = "decision",
+             transfer_run: str = "steer-Olmo-3.1-32B-Instruct-main", pre_run: str = "",
+             layers: str = "16,20,24,28,32,36,40,44,48", alphas: str = "-16,-8,-4,-2,-1,1,2,4,8,16", gpu: str = "H200",
+             n_eval_cell: int = 150, chunk: int = 20, kv_gb: float = 40.0, max_rows: int = 256):
+    """--pre-run: pre-trace run whose `real` is V_pre and whose eval_items.json is reused (Think RL 2300).
+    --kv-gb: memory for the per-row prefix cache copies (32B bf16 weights take ~64 GB of the H200's 141)."""
+    assert thinking in ("native", "on"), "the decision point follows a reasoning trace"
+    spawn(gpu, stage="decision", model=model, thinking=thinking, tag=tag, harness_tag=harness_tag,
+          harness=f"/results/{harness_tag}", transfer_run=transfer_run, transfer=f"/results/{transfer_run}/vectors.pt",
+          pre_run=f"/results/{pre_run}" if pre_run else "",
+          pre_vectors=f"/results/{pre_run}/vectors.pt" if pre_run else "",
+          layers=[int(L) for L in layers.split(",")], alphas=[int(a) for a in alphas.split(",")],
+          n_eval_cell=n_eval_cell, chunk=chunk, kv_gb=kv_gb, max_rows=max_rows)

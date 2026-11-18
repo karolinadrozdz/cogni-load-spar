@@ -8,7 +8,7 @@ Construction set: no-trace Phase 2 prompts on the Phase 0 questions. margin = ma
 five digit log-probs / tau, tau fitted on Phase 0. Among correct trials, walk the 75 highest-margin (descending) and the
 75 lowest (ascending), keeping a trial only while fewer than int(25 * 0.28) = 7 of its group chose the same option,
 until 25 each. v_L = mean(high) - mean(low), stored as a unit vector with scale_L = 0.03 * mean ||h_L|| over all
-construction trials. Controls: `random` (one unit Gaussian, seed 0) and `shuffled` (two pseudo-groups of 12-13 real high
+construction trials. Controls: `random` (one unit Gaussian, seed 0), random_0 .. random_9 (seeds 0-9) and `shuffled` (two pseudo-groups of 12-13 real high
 plus 13-12 real low items, seed 0, with its component along v_L removed), same scale_L. Eval set: 150 correct + 150 incorrect Phase 1 items by the unsteered
 no-trace answer, seed 0, stored in shuffled order so a prefix is mixed. Writes vectors.pt and eval_items.json.
 
@@ -17,6 +17,8 @@ build_pretrace. Labels from the harness run's Phase 1 k-sample consistency (samp
 high = k/k, low = 1..k-1 and Phase 1 correct, 70 each (fewer, >= 50, if the cap cannot fill 70) drawn at random
 (seed 0) from the non-eval items with a cap of int(0.28 n) per gt_position; same vector, controls and scale recipe;
 adds L* (5-fold CV AUROC on the construction items), held-out validity per layer and the bootstrap CI to vectors.pt.
+
+Decision-point runs (the decision stage writes decision_items.csv and decision_hiddens.pt): build_decision.
 """
 
 import json
@@ -61,8 +63,18 @@ def directions(h, layers, pos, high, low, scale_rows, norm_frac=0.03):
     # orthogonalised so the control shares no component with the real direction
     shuffled = unit({L: d - (d @ real[L]) * real[L] for L, d in diff(*pseudo).items()})
     return dict(layers=layers, real=real, shuffled=shuffled, random={L: noise / noise.norm() for L in layers},
+                **random_directions(h.shape[-1], layers),
                 scale={L: norm_frac * float(h[k, scale_rows].norm(dim=-1).mean()) for k, L in enumerate(layers)},
                 high=high, low=low, pseudo=pseudo), raw
+
+
+def random_directions(dim, layers, n=10):
+    """random_0 .. random_<n-1>: unit Gaussian directions, seeds 0 .. n-1, the same at every layer."""
+    out = {}
+    for s in range(n):
+        noise = torch.randn(dim, generator=torch.Generator().manual_seed(s))
+        out[f"random_{s}"] = {L: noise / noise.norm() for L in layers}
+    return out
 
 
 def print_vectors(vectors, raw):
@@ -199,6 +211,53 @@ def build_pretrace(run, n_group=70, min_group=50, max_choice=0.28, norm_frac=0.0
     print(f"L* = {L_star} (best 5-fold CV AUROC among sweep layers {hid['sweep']}); eval AUROC high/low at L* "
           f"{validity[L_star]['auroc']:.3f}, 95% CI [{ci[0]:.3f}, {ci[1]:.3f}] -> "
           f"{'VALID' if vectors['valid'] else 'NOT VALID'} (lower bound > {valid_lower})")
+
+
+def build_decision(run, transfer, pre=None, norm_frac=0.03):
+    """Vectors at the decision position (the input producing the answer digit) of the construction Phase 1 traces,
+    decision_hiddens.pt + decision_items.csv: end_correct = unit mean(Phase 1 correct) - mean(incorrect); end_verbal =
+    unit mean(verbal midpoint >= 0.85) - mean(<= 0.35), valid and non-truncated verbal only; each with `_shuffled`
+    (labels permuted among the same items, seed 0). transfer / transfer_shuffled = `real` / `shuffled` of the vectors.pt
+    at `transfer` (Instruct run), pre = `real` of the one at `pre` (pre-trace run), unit-normalised; random_0..9.
+    scale_L = norm_frac * mean ||h_L|| over the construction traces, for every vector."""
+    run = Path(run)
+    hid = torch.load(run / "decision_hiddens.pt")
+    items = pd.read_csv(run / "decision_items.csv").set_index("question_index").loc[hid["question_index"]]
+    h, layers = hid["h"].float(), hid["layers"]
+    unit = lambda d: {L: v.float() / v.float().norm() for L, v in d.items()}
+    contrast = lambda hi, lo: unit({L: h[k, hi].mean(0) - h[k, lo].mean(0) for k, L in enumerate(layers)})
+
+    def shuffled(hi, lo):
+        keep = np.flatnonzero(hi | lo)
+        perm = np.zeros_like(hi)
+        perm[keep] = np.random.default_rng(0).permutation(hi[keep])
+        return contrast(perm, (hi | lo) & ~perm)
+
+    correct = items.is_correct.to_numpy() == 1
+    ok = ((items.confidence_valid == 1) & (items.verbal_truncated == 0)).to_numpy()
+    high, low = ok & (items.confidence_midpoint >= 0.85).to_numpy(), ok & (items.confidence_midpoint <= 0.35).to_numpy()
+    t = torch.load(transfer)
+    assert t["real"][layers[0]].shape[-1] == h.shape[-1], "transfer vector width differs"
+    vectors = dict(layers=layers, scale={L: norm_frac * float(h[k].norm(dim=-1).mean()) for k, L in enumerate(layers)},
+                   end_correct=contrast(correct, ~correct), end_correct_shuffled=shuffled(correct, ~correct),
+                   end_verbal=contrast(high, low), end_verbal_shuffled=shuffled(high, low),
+                   transfer=unit({L: t["real"][L] for L in layers}),
+                   transfer_shuffled=unit({L: t["shuffled"][L] for L in layers}),
+                   **random_directions(h.shape[-1], layers),
+                   n_correct=int(correct.sum()), n_incorrect=int((~correct).sum()), n_verbal_high=int(high.sum()),
+                   n_verbal_low=int(low.sum()))
+    if pre:
+        vectors["pre"] = unit({L: torch.load(pre)["real"][L] for L in layers})
+    torch.save(vectors, run / "vectors.pt")
+
+    cos = lambda a, b, L: f"{torch.cosine_similarity(vectors[a][L], vectors[b][L], 0):.3f}" if b in vectors else ""
+    print(f"construction {len(items)} traces: correct {vectors['n_correct']} / incorrect {vectors['n_incorrect']}; "
+          f"verbal >= 0.85 {vectors['n_verbal_high']} / <= 0.35 {vectors['n_verbal_low']}")
+    print("layer   scale  cos(end_correct, end_verbal)  cos(end_correct, transfer)  cos(end_verbal, transfer)  "
+          "cos(transfer, pre)")
+    for L in layers:
+        print(f"{L:5d} {vectors['scale'][L]:7.2f} {cos('end_correct', 'end_verbal', L):>28} "
+              f"{cos('end_correct', 'transfer', L):>27} {cos('end_verbal', 'transfer', L):>26} {cos('transfer', 'pre', L):>19}")
 
 
 def build(run, n_group=25, n_eval_cell=150, multiplier=3, max_choice=0.28, norm_frac=0.03):

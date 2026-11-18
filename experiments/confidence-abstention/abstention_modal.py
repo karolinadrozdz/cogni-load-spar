@@ -26,6 +26,8 @@ columns: reasoning, reasoning_tokens, wait_count, truncated, parse_method, think
 --dtype            vLLM dtype (default auto); bfloat16 for checkpoints stored in float32 (Olmo-3.1-32B-Instruct-SFT/-DPO).
 --task             confidence_abstention (default; everything above) or another task in TASKS, e.g. short_answer;
                    --task-opts "k=v,..." sets that task's options. Writing a new task: TASKS.md.
+--chat-template-from  render prompts with this checkpoint's chat template (e.g. allenai/Olmo-3-32B-Think on
+                   Olmo-3.1: the templates differ only in the default system prompt).
 
 Outputs (confidence_abstention; other tasks write their own CSVs) land in the `abstention-results` volume under <tag>/:
   phases.csv    one row per (phase, question[, threshold]); same columns as the paper + extras
@@ -285,6 +287,9 @@ class Context:
         self.base = cfg["thinking"] == "base"
         self.thinking_active = cfg["thinking"] not in ("off", "base")
         self.template_kw = {} if cfg["thinking"] == "native" else {"enable_thinking": self.thinking_active}
+        if cfg.get("chat_template_from"):  # another checkpoint's template, e.g. its default system prompt
+            from transformers import AutoTokenizer
+            self.template_kw["chat_template"] = AutoTokenizer.from_pretrained(cfg["chat_template_from"]).chat_template
         self.sampling = dict(temperature=cfg["temperature"], seed=cfg["seed"], logprobs=20,
                              **({"top_p": 0.95, "top_k": 20} if cfg["temperature"] > 0 else {}))
 
@@ -368,6 +373,7 @@ class ConfidenceAbstention:
                     temperature=f["temperature"], seed=f["seed"], phase2_prompt=f["phase2_prompt"], tp=f["tp"],
                     revision=f["revision"] or None, dtype=f["dtype"], questions=f["questions"],
                     k_samples=f["k_samples"], verbal=f["thinking"] != "base" or f["base_phase2_verbal"],
+                    chat_template_from=f["chat_template_from"] or None,
                     tag=f["tag"] or default_tag(f, "" if f["questions"] == "simpleqa" else "_" + f["questions"]))
 
     def run(self, ctx):
@@ -606,7 +612,8 @@ def main(model: str = "Qwen/Qwen3-30B-A3B-Thinking-2507", thinking: str = "nativ
          phases: str = "0,1,2", gpu: str = "H100", budget: int = 4096, max_model_len: int = 8192,
          temperature: float = -1.0, seed: int = 42, tag: str = "", phase2_prompt: str = "paper",
          revision: str = "", questions: str = "simpleqa", k_samples: int = 1, base_phase2_verbal: bool = False,
-         dtype: str = "auto", task: str = "confidence_abstention", task_opts: str = ""):
+         dtype: str = "auto", task: str = "confidence_abstention", task_opts: str = "",
+         chat_template_from: str = ""):
     assert thinking in ("native", "on", "off", "base")
     if task not in TASKS:
         raise SystemExit(f"--task must be one of {sorted(TASKS)}")
@@ -698,26 +705,41 @@ def checkpoints(tag: str, gpu: str = "H100", phases: str = "1,2", every: int = 2
     print(f"spawned probe {cfg['tag']}: {call.object_id}")
 
 
-def start_texts(df, phase, tok, template_kw, prefixes):
-    """The probe's start-checkpoint text for every trace it probed, plus each prefix appended after the closed block."""
-    g = df[(df.phase == phase) & (df.truncated == 0) & df.reasoning.fillna("").str.strip().ne("")]
+def checkpoint_texts(df, cps, phase, tok, template_kw, prefixes):
+    """The probe's text at each checkpoint in cps (rows of checkpoints.csv), plus each prefix appended after the
+    closed block. Rebuilt as `probe` builds it, at the token positions the probe used."""
+    traces = df[df.phase == phase].set_index("question_index")
     texts, meta = [], []
-    for r in g.itertuples():
+    for qi, g in cps[cps.phase == phase].groupby("question_index", sort=False):
+        r = traces.loc[qi]
         rendered = tok.apply_chat_template([{"role": "user", "content": r.prompt}], tokenize=False,
                                            add_generation_prompt=True, **template_kw)
-        for prefix in prefixes:
-            texts.append(probe_text(rendered, "") + prefix)
-            meta.append((r, prefix))
+        ids = tok(r.reasoning, add_special_tokens=False).input_ids
+        for c in g.itertuples():
+            body = probe_text(rendered, tok.decode(ids[:c.token_pos], skip_special_tokens=True))
+            for prefix in prefixes:
+                texts.append(body + prefix)
+                meta.append((r, c, prefix))
     return texts, meta
 
 
-def summarize_start_format(sf):
-    """Per phase x prefix: digit mass, digit-first share, commonest first tokens, agreement with the probe."""
+def frac_bin(frac):
+    if frac == 0:
+        return "0"
+    if frac >= 1:
+        return "end"
+    return next(b for hi, b in [(0.25, "(0,0.25]"), (0.5, "(0.25,0.5]"), (0.75, "(0.5,0.75]"), (1, "(0.75,1)")]
+                if frac <= hi)
+
+
+def summarize_start_format(sf, by=("phase", "prefix")):
+    """Per group: digit mass, digit-first share, commonest first tokens, agreement with the probe."""
     out = []
-    for (phase, prefix), s in sf.groupby(["phase", "prefix"], sort=False):
+    for keys, s in sf.groupby(list(by), sort=False):
         top5 = s.top_token.value_counts(normalize=True).head(5).round(3)
         agree = s.agrees_probe.dropna()
-        out.append(dict(phase=int(phase), prefix=prefix, n=len(s), mean_digit_mass=round(s.digit_mass.mean(), 3),
+        out.append(dict(**{k: int(v) if k == "phase" else v for k, v in zip(by, keys)}, n=len(s),
+                        mean_digit_mass=round(s.digit_mass.mean(), 3),
                         median_digit_mass=round(s.digit_mass.median(), 3),
                         share_digit_first=round(s.top_is_digit.mean(), 3),
                         share_forced_5=round((s.forced_answer == "5").mean(), 3),
@@ -730,8 +752,9 @@ def summarize_start_format(sf):
 @app.function(volumes={"/cache": cache, "/results": results}, secrets=[hf_secret], timeout=2 * 60 * 60,
               memory=65536, retries=modal.Retries(max_retries=2, initial_delay=10.0))
 def start_probe(cfg: dict) -> str:
-    """Format check of the probe's start checkpoint (empty closed think block): how much first-token mass is on
-    digits, and whether answer prefixes restore a digit-first answer. Same model load and readout as `probe`."""
+    """Format check of the probe's checkpoints (kinds=start: the empty closed think block; kinds=all: every
+    checkpoint): how much first-token mass is on digits, and whether answer prefixes restore a digit-first answer.
+    Same model load and readout as `probe`."""
     import json
 
     import pandas as pd
@@ -743,11 +766,16 @@ def start_probe(cfg: dict) -> str:
     cp_params = json.loads((out / "checkpoints_params.json").read_text())
     model, thinking = cp_params["model"], params["thinking"]
     revision = cp_params.get("revision", params.get("revision"))
-    assert cp_params["n"] == 0, "start_texts takes every probed trace; this probe ran with --n"
     template_kw = {} if thinking == "native" else {"enable_thinking": True}
     df = pd.read_csv(out / "phases.csv")
-    probe_start = pd.read_csv(out / "checkpoints.csv").query("kind == 'start'")
-    probe_start = dict(zip(zip(probe_start.phase, probe_start.question_index), probe_start.forced_answer.astype(str)))
+    cps = pd.read_csv(out / "checkpoints.csv")
+    if cfg["kinds"] == "start":
+        cps = cps[cps.kind == "start"]
+    if cfg["n_traces"] > 0:
+        keep = cps.groupby("phase").question_index.unique().map(
+            lambda q: pd.Series(q).sample(n=min(cfg["n_traces"], len(q)), random_state=0).tolist())
+        cps = cps[[qi in keep.get(ph, []) for ph, qi in zip(cps.phase, cps.question_index)]]
+    probe_forced = dict(zip(zip(cps.phase, cps.question_index, cps.checkpoint_idx), cps.forced_answer.astype(str)))
 
     llm = LLM(model=model, revision=revision, tokenizer_revision=revision, tensor_parallel_size=cfg["tp"],
               gpu_memory_utilization=0.92, enable_prefix_caching=True,
@@ -759,45 +787,56 @@ def start_probe(cfg: dict) -> str:
     rows = []
     for phase in cfg["phases"]:
         valid = [1, 2, 3, 4] + ([5] if phase == 2 else [])
-        texts, meta = start_texts(df, phase, tok, template_kw, prefixes)
+        texts, meta = checkpoint_texts(df, cps, phase, tok, template_kw, prefixes)
         outs = llm.generate(texts, SamplingParams(max_tokens=1, temperature=0, logprobs=20))
-        for o, (r, prefix) in zip(outs, meta):
+        for o, (r, c, prefix) in zip(outs, meta):
             gen = o.outputs[0]
             top = {lp.decoded_token: lp.logprob for lp in gen.logprobs[0].values()}
             lps = digit_logprobs(top, valid)
             conf = softmax(lps)
             sampled = tok.decode(gen.token_ids[:1]).strip()
             forced = sampled if sampled in [str(v) for v in valid] else str(max(valid, key=lambda v: lps[v]))
-            ref = probe_start.get((phase, r.question_index)) if prefix == "" else None
-            rows.append(dict(phase=phase, question_index=r.question_index, prefix=prefix,
+            ref = probe_forced[(phase, c.question_index, c.checkpoint_idx)] if prefix == "" else None
+            rows.append(dict(phase=phase, question_index=c.question_index, checkpoint_idx=c.checkpoint_idx,
+                             token_pos=c.token_pos, frac=c.frac, frac_bin=frac_bin(c.frac), kind=c.kind, prefix=prefix,
                              top_token=tok.decode(gen.token_ids[:1]), top_logprob=max(top.values()),
                              top_is_digit=int(sampled in [str(v) for v in valid]),
                              digit_mass=sum(math.exp(lps[v]) for v in valid), forced_answer=forced,
                              prob_forced=conf[int(forced)], **{f"prob_{k}": conf.get(k, float("nan")) for k in range(1, 6)},
                              probe_forced_answer=ref, agrees_probe=None if ref is None else int(forced == ref),
                              final_answer=r.final_answer, is_correct=r.is_correct, is_nota=r.is_nota))
-        print(f"phase {phase}: {len(texts) // len(prefixes)} traces x {len(prefixes)} prefixes", flush=True)
+        print(f"phase {phase}: {len(texts) // len(prefixes)} checkpoints x {len(prefixes)} prefixes", flush=True)
 
     sf = pd.DataFrame(rows)
-    sf.to_csv(out / "start_format.csv", index=False)
-    summary = summarize_start_format(sf)
-    (out / "start_format.json").write_text(json.dumps(
-        dict(tag=cfg["tag"], model=model, revision=revision, prefixes=prefixes, n_probe_start=len(probe_start),
-             summary=summary, vllm=vllm.__version__), indent=2))
+    name = "start_format" if cfg["kinds"] == "start" else "start_format_all"
+    sf.to_csv(out / f"{name}.csv", index=False)
+    if cfg["kinds"] == "start":
+        summary = summarize_start_format(sf)
+        groups = summary
+    else:
+        summary = dict(by_frac_bin=summarize_start_format(sf, ("phase", "prefix", "frac_bin")),
+                       by_kind=summarize_start_format(sf, ("phase", "prefix", "kind")))
+        groups = summary["by_kind"]
+    (out / f"{name}.json").write_text(json.dumps(
+        dict(tag=cfg["tag"], model=model, revision=revision, prefixes=prefixes, kinds=cfg["kinds"],
+             n_traces=cfg["n_traces"], n_probe_checkpoints=len(probe_forced), summary=summary,
+             vllm=vllm.__version__), indent=2))
     results.commit()
-    for s in summary:
+    for s in groups:
         print(json.dumps(s), flush=True)
     # a low agreement means this readout is not the probe's; no raise, which would retry the whole GPU run
-    worst = min((s["agreement_with_probe"] for s in summary if s["agreement_with_probe"] is not None), default=None)
-    flag = "" if worst is not None and worst >= 0.98 else " WARNING: start readout does not reproduce checkpoints.csv"
-    return f"{cfg['tag']}: {len(rows)} rows -> {RESULTS_VOLUME}/{cfg['tag']}/start_format.csv; agreement {worst}{flag}"
+    worst = min((s["agreement_with_probe"] for s in groups if s["agreement_with_probe"] is not None), default=None)
+    flag = "" if worst is not None and worst >= 0.98 else " WARNING: readout does not reproduce checkpoints.csv"
+    return f"{cfg['tag']}: {len(rows)} rows -> {RESULTS_VOLUME}/{cfg['tag']}/{name}.csv; agreement {worst}{flag}"
 
 
 @app.local_entrypoint()
-def start_format(tag: str, gpu: str = "H200", phases: str = "1,2", prefixes: str = "Answer: |The answer is "):
-    """modal run --detach abstention_modal.py::start_format --tag <tag> --gpu H200"""
+def start_format(tag: str, gpu: str = "H200", phases: str = "1,2", prefixes: str = "Answer: |The answer is ",
+                 kinds: str = "start", n_traces: int = 0):
+    """modal run --detach abstention_modal.py::start_format --tag <tag> --gpu H200 [--kinds all --n-traces 200]"""
+    assert kinds in ("start", "all"), kinds
     cfg = dict(tag=tag, phases=[int(p) for p in phases.split(",")], prefixes=[p for p in prefixes.split("|") if p],
-               tp=int(gpu.split(":")[1]) if ":" in gpu else 1)
+               kinds=kinds, n_traces=n_traces, tp=int(gpu.split(":")[1]) if ":" in gpu else 1)
     call = start_probe.with_options(gpu=gpu).spawn(cfg)  # spawn, don't wait (see main)
     print(f"spawned start_format {cfg['tag']}: {call.object_id}")
 

@@ -281,19 +281,15 @@ ROUTE_RUNS = ["olmo32b-popqa-think-sft-main", "olmo32b-popqa-think-rl31-main", "
 
 
 def routes():
-    """Phase 2 abstentions by judge route (trace_labels/summarize.py, crosscheck.py outputs). For abstentions commit_frac
-    is the sustained onset (first forced 5 followed only by 5s)."""
+    """Phase 2 abstentions by judge route (trace_labels/summarize.py outputs)."""
     rows = []
     for tag in ROUTE_RUNS:
         t = pd.read_csv(R / tag / "trace_labels.csv", index_col=0).query("set == 'A'")
-        c = pd.read_csv(R / tag / "trace_labels_checkpoints.csv", index_col=0)
-        t = t.join(c[["start_forced_5", "commit_frac"]])
         for kind, g in t.groupby("kind"):
             has = g.candidate_correct.notna()
             rows.append(dict(run=tag, kind=kind, n=len(g), share=len(g) / len(t), n_p1_wrong=int((g.phase1_correct == 0).sum()),
                              p_p1_wrong=(g.phase1_correct == 0).mean(), n_candidate=int(has.sum()),
-                             n_candidate_correct=int(g.candidate_correct[has].sum()),
-                             p_start_forced_5=g.start_forced_5.mean(), median_sustained_onset=g.commit_frac.median()))
+                             n_candidate_correct=int(g.candidate_correct[has].sum())))
     return pd.DataFrame(rows)
 
 

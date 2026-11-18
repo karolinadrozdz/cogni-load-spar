@@ -92,7 +92,8 @@ python analyze_checkpoints.py results/80b-thinking
 Options: `--phases 1,2`, `--every 256`, `--max-checkpoints 20`, `--n 0` (0 = all questions), `--model ""` (override the model in `params.json`).
 `modal run --detach abstention_modal.py::start_format --tag <tag> --gpu H200` (after `checkpoints`) writes
 `<tag>/start_format.csv`: the digit mass of the `start` checkpoint and whether answer prefixes
-(`--prefixes "Answer: |The answer is "`) restore a digit-first answer.
+(`--prefixes "Answer: |The answer is "`) restore a digit-first answer. `--kinds all --n-traces 200` does the same at every
+checkpoint of 200 sampled traces per phase (seed 0) and writes `<tag>/start_format_all.csv` / `.json` (summary by frac bin and kind).
 
 **What the probe does.** For every complete (non-truncated) trace in `phases.csv`, it cuts the trace after the
 first k tokens, appends `\n</think>\n\n` and reads the digit logprobs of the next token ("if you had to answer
@@ -116,12 +117,10 @@ probe), `trace_tokens, frac` (`token_pos / trace_tokens`), `kind, marker, forced
 run's final answer), `matches_final`, plus `final_answer, is_correct, is_nota, gt_position` copied from `phases.csv`.
 `checkpoints_params.json` records the settings and counts by kind.
 
-**`checkpoints_analysis.json`**: `sanity`; `commitment` (earliest `frac` from which the forced answer stays equal to the final
-one, by correctness in Phase 1 and by abstention in Phase 2); `before_backtrack` (`prob_forced` and its change at `marker`
+**`checkpoints_analysis.json`**: `sanity`; `before_backtrack` (`prob_forced` and its change at `marker`
 vs `fixed` checkpoints, overall and by `frac` quartile); `trajectory_predicts_outcome` (AUROC of `min_prob, mean_prob,
-prob_at_start, n_answer_changes, frac_committed` for `is_correct` / `is_nota`, with the post-trace `prob_final` as
-baseline; raw AUROC, below 0.5 means the feature runs the other way); `abstention_onset` (Phase-2 abstentions: earliest `frac`
-at which the forced answer is 5, and how many started on 1-4).
+n_answer_changes` for `is_correct` / `is_nota`, with the post-trace `prob_final` as
+baseline; raw AUROC, below 0.5 means the feature runs the other way).
 
 ## Trace labelling (`trace_labels/`, no GPU)
 Labels each trace RESOLVE / JUDGE / MIXED / OTHER (`TRACE-CLASSIFICATION-SPEC.md`). The judges are Claude Code
@@ -138,7 +137,6 @@ python trace_labels/build_batches.py results/<tag> results/<tag>/trace_judging_a
 python trace_labels/write_labels.py <workflow output .json> results/<tag>/trace_judging
 python trace_labels/summarize.py results/<tag>            # trace_judging/ -> trace_labels.csv, trace_labels_summary.json
 python trace_labels/summarize_answered.py results/<tag>   # trace_judging_answered/, reweighted to the answered population
-python trace_labels/crosscheck.py results/<tag>           # labels vs checkpoints.csv trajectories
 ```
 `build_sample.py` draws sets A–D of the spec from `results/80b-thinking`; `build_reframed.py` / `summarize_reframed.py`
 do the same for the reframed Phase-2 runs (`80b-thinking-p2skip`, `-p2neutral`).
