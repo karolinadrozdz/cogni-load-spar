@@ -1,0 +1,15 @@
+1	cm-instruct-sft	--model allenai/Olmo-3.1-32B-Instruct-SFT --thinking off --dtype bfloat16
+1	cm-instruct-dpo	--model allenai/Olmo-3.1-32B-Instruct-DPO --thinking off --dtype bfloat16
+1	cm-instruct-rl	--model allenai/Olmo-3.1-32B-Instruct --thinking off
+1	cm-think-sft-1e-4-step2000	--model allenai/Olmo-3-32B-Think-SFT --revision 1e-4-step2000 --thinking native
+1	cm-think-sft-1e-4-step6000	--model allenai/Olmo-3-32B-Think-SFT --revision 1e-4-step6000 --thinking native
+2	cm-think-sft-main	--model allenai/Olmo-3-32B-Think-SFT --thinking native
+2	cm-think-dpo	--model allenai/Olmo-3-32B-Think-DPO --thinking native
+2	cm-think-rl-step0050	--model allenai/Olmo-3-32B-Think --revision step_050 --thinking native
+2	cm-think-rl-step0250	--model allenai/Olmo-3-32B-Think --revision step_250 --thinking native
+2	cm-think-rl-step0500	--model allenai/Olmo-3-32B-Think --revision step_500 --thinking native
+3	cm-think-rl-main	--model allenai/Olmo-3-32B-Think --thinking native
+3	cm-think-rl31-step1100	--model allenai/Olmo-3.1-32B-Think --revision step_1100 --thinking native
+3	cm-think-rl31-step1500	--model allenai/Olmo-3.1-32B-Think --revision step_1500 --thinking native
+3	cm-think-rl31-step1900	--model allenai/Olmo-3.1-32B-Think --revision step_1900 --thinking native
+3	cm-think-rl31-main	--model allenai/Olmo-3.1-32B-Think --thinking native

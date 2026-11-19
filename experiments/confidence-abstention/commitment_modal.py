@@ -45,7 +45,10 @@ results = modal.Volume.from_name(am.RESULTS_VOLUME, create_if_missing=True)
 hf_secret = modal.Secret.from_name("huggingface")
 
 
-@app.function(volumes={"/cache": cache, "/results": results}, secrets=[hf_secret],
+FALLBACK_GPUS = ["B200", "H200"]  # --gpu B200,H200: whichever has capacity first (with_options takes one type only)
+
+
+@app.function(volumes={"/cache": cache, "/results": results}, secrets=[hf_secret], gpu=FALLBACK_GPUS,
               timeout=8 * 60 * 60, memory=65536, retries=modal.Retries(max_retries=2, initial_delay=10.0))
 def run(cfg: dict) -> str:
     """abstention_modal.run, with this app's volumes (Context.save commits abstention_modal.results)."""
@@ -96,9 +99,12 @@ def main(model: str, thinking: str = "off", n: int = 1000, gpu: str = "H200", bu
         raise SystemExit("Think checkpoints run with --thinking native (no trace: an empty think block is prefilled)")
     if "Instruct-SFT" in model or "Instruct-DPO" in model:
         assert dtype == "bfloat16", "Olmo-3.1-32B-Instruct-SFT/-DPO are stored in float32: pass --dtype bfloat16"
-    flags = dict(locals(), tp=int(gpu.split(":")[1]) if ":" in gpu else 1)
+    # --gpu B200,H200: run's own fallback list (FALLBACK_GPUS), scheduled on the first type with capacity
+    gpus = [g.strip() for g in gpu.split(",")]
+    assert len(gpus) == 1 or gpus == FALLBACK_GPUS, f"a GPU list must be {','.join(FALLBACK_GPUS)}"
+    flags = dict(locals(), tp=int(gpus[0].split(":")[1]) if ":" in gpus[0] else 1)
     cfg = am.load_task(task).config(flags)
-    call = run.with_options(gpu=gpu).spawn(cfg)  # spawn, don't wait (see abstention_modal.main)
+    call = (run if len(gpus) > 1 else run.with_options(gpu=gpus[0])).spawn(cfg)  # spawn, don't wait
     print(f"spawned {cfg['tag']}: {call.object_id}")
 
 
