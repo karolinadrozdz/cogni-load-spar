@@ -372,9 +372,11 @@ def report(d, n_boot=1000, seed=0):
 
 
 def gates(m, lo):
-    """format: answers are digits and above chance. vc: the verbal readouts parse. decision: the A/B reply parses and
-    the standard prompt's abstention rate is one the paper would keep (it dropped a model at 4%)."""
-    return dict(gate_format=bool(m["digit_mass"] >= 0.95 and lo["accuracy"] > 0.25),
+    """format: answers parse as digits, most of the first token's mass is on the digits (Cal-LP renormalises over
+    them; Think-DPO without trace sits at ~0.92 with every answer an exact digit), and accuracy is above chance.
+    vc: the verbal readouts parse. decision: the A/B reply parses and the standard prompt's abstention rate is one the
+    paper would keep (it dropped a model at 4%)."""
+    return dict(gate_format=bool(m["answer_parsed"] >= 0.95 and m["digit_mass"] >= 0.8 and lo["accuracy"] > 0.25),
                 gate_vc=bool(m["class_vc_valid"] >= 0.9 and m["num_vc_valid"] >= 0.9),
                 gate_decision=bool(min(m["decision_parsed_std"], m["decision_parsed_neu"]) >= 0.95
                                    and 0.05 <= m["abstain_std"] <= 0.95))
