@@ -36,7 +36,8 @@ image = (
 )
 fetch_image = (modal.Image.debian_slim(python_version="3.12")
                .uv_pip_install("huggingface_hub[hf_transfer]", "hf_xet")
-               .env({"HF_HOME": "/cache/hf", "HF_HUB_ENABLE_HF_TRANSFER": "1"}))
+               .env({"HF_HOME": "/cache/hf", "HF_HUB_ENABLE_HF_TRANSFER": "1"})
+               .add_local_python_source("abstention_modal"))  # this file imports it at the top
 
 app = modal.App("confidence-commitment", image=image)
 cache = modal.Volume.from_name("abstention-hf-cache", create_if_missing=True)
