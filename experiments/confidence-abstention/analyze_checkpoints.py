@@ -5,7 +5,7 @@
 Each checkpoint is the answer the model gives if the think block is force-closed after the first
 `frac` of its trace. `forced_answer` / `prob_forced` are that answer and its probability (softmax over
 the valid digits). Only complete (non-truncated) traces are probed. AUROCs are raw (feature higher ->
-outcome 1), so a value below 0.5 means the feature runs the other way. Needs pandas, numpy, scikit-learn.
+outcome 1), so a value below 0.5 means the feature runs the other way.
 """
 
 import json
@@ -14,7 +14,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from sklearn.metrics import roc_auc_score
+
+from stats import roc_auc
 
 d = Path(sys.argv[1])
 df = pd.read_csv(d / "checkpoints.csv").sort_values(["phase", "question_index", "checkpoint_idx"])
@@ -25,17 +26,9 @@ report = {"run": d.name, "n_traces": {int(p): int(g.question_index.nunique()) fo
           "n_checkpoints": {k: int(c) for k, c in df.kind.value_counts().items()}}
 
 
-def quart(x):
-    x = pd.Series(x).dropna()
-    if x.empty:
-        return {"n": 0}
-    q = x.quantile([0.25, 0.5, 0.75]).round(3)
-    return {"n": len(x), "q25": q[0.25], "median": q[0.5], "q75": q[0.75]}
-
-
-def auroc(y, x):
-    y, x = np.asarray(y), np.asarray(x, dtype=float)
-    return round(roc_auc_score(y, x), 3) if len(set(y)) == 2 else None  # both classes needed
+def auroc3(y, x):
+    a = roc_auc(np.asarray(y), np.asarray(x, dtype=float))
+    return None if np.isnan(a) else round(a, 3)
 
 
 def per_phase(fn):
@@ -83,8 +76,8 @@ for p, g in tr.groupby("phase"):
     y = g[OUTCOME[p]]
     feats = ["min_prob", "mean_prob", "n_answer_changes"]
     traj[f"phase{p}"] = {"outcome": OUTCOME[p], "n": len(g), "rate": round(y.mean(), 3),
-                         "auroc": {f: auroc(y, g[f]) for f in feats},
-                         "baseline_post_trace_prob_final": auroc(y, g.prob_final_end)}
+                         "auroc": {f: auroc3(y, g[f]) for f in feats},
+                         "baseline_post_trace_prob_final": auroc3(y, g.prob_final_end)}
 report["trajectory_predicts_outcome"] = traj
 
 (d / "checkpoints_analysis.json").write_text(json.dumps(report, indent=2, default=str))

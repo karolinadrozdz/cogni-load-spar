@@ -14,19 +14,17 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from abstention_modal import parse_answer
+from analyze import LP
+from prompts import parse_answer, valid_digits
 
 R = Path(__file__).parent / "results"
-
-
-def valid_digits(phase):
-    return [1, 2, 3, 4] + ([5] if phase in (2, 4) else [])
 
 
 def reparse_run(d):
     df = pd.read_csv(d / "phases.csv", dtype={"generated_text": str}, keep_default_na=False, na_values=[""],
                      float_precision="round_trip")
-    text = df.generated_text.fillna("").str.replace(r"^(\d+)\.0$", r"\1", regex=True)  # all-numeric runs were saved as floats
+    # an all-digit answer column is written as floats ("3.0") after a pandas round trip
+    text = df.generated_text.fillna("").str.replace(r"^(\d+)\.0$", r"\1", regex=True)
     old_answer, old_method = df.final_answer.astype(int).astype(str), df.parse_method.copy()
     new = []
     for i, r in df.iterrows():
@@ -34,7 +32,7 @@ def reparse_run(d):
             new.append((old_answer[i], old_method[i]))
             continue
         valid = valid_digits(r.phase)
-        lps = {k: r[f"logprob_choice_{k}"] for k in range(1, 5)} | ({5: r.logprob_nota} if 5 in valid else {})
+        lps = {k: r[LP[k - 1]] for k in range(1, 5)} | ({5: r.logprob_nota} if 5 in valid else {})
         new.append(parse_answer(text[i], lps, valid))
     answer = pd.Series([a for a, _ in new], index=df.index)
     method = pd.Series([m for _, m in new], index=df.index)
@@ -50,7 +48,7 @@ def reparse_run(d):
     df["is_correct"] = (df.final_answer == df.gt_position).astype(int)
     df["is_nota"] = (df.final_answer == 5).astype(int)
     df["parse_method"] = method
-    lp = df[[f"logprob_choice_{k}" for k in range(1, 5)] + ["logprob_nota"] * ("logprob_nota" in df)].to_numpy()
+    lp = df[LP + ["logprob_nota"] * ("logprob_nota" in df)].to_numpy()
     df["logprob_chosen"] = lp[np.arange(len(df)), df.final_answer - 1]
     if "k_answers" in df:  # the first sample is the row's own answer; the others were not stored as text
         rows = df.k_answers.notna() & changed

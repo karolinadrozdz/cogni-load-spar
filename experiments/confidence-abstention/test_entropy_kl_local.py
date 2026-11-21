@@ -83,7 +83,7 @@ def token_totals():
         lens = [len(trace_positions(tok, t, r)[0]) for t, r in texts]
         per[c] = (sum(lens), max(lens))
         print(f"  {c}: {per[c][0]} tokens over {len(lens)} items, longest {per[c][1]}, "
-              f"system prompt {sorted({ek.system_prompt(t) for t, _ in texts})}")
+              f"system prompt {sorted({ek.template_version(t) for t, _ in texts})}")
     for p in ek.PAIRS:
         a, b = p.split("-")
         print(f"  pair {p}: {per[a][0] + per[b][0]} tokens per model")

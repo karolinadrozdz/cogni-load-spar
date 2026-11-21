@@ -10,6 +10,20 @@ from pathlib import Path
 import pandas as pd
 
 
+def write_batches(rows, out, batch_size, keys):
+    """out/sample.csv (rows without reasoning and options) and out/batch_NNN.jsonl (`keys` of each row), rows in a
+    seed-0 shuffled order so the batch position carries no information. Returns the number of batches."""
+    out.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).drop(columns=["reasoning", "options"]).to_csv(out / "sample.csv", index=False)
+    order = pd.Series(range(len(rows))).sample(frac=1, random_state=0).tolist()
+    nb = -(-len(rows) // batch_size)
+    for b in range(nb):
+        with open(out / f"batch_{b:03d}.jsonl", "w") as f:
+            for i in order[b * batch_size:(b + 1) * batch_size]:
+                f.write(json.dumps({k: rows[i][k] for k in keys}) + "\n")
+    return nb
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("run", type=Path)
@@ -32,15 +46,7 @@ def main():
                  final_answer=int(r.final_answer), phase1_correct=int(p1.loc[r.question_index, "is_correct"]),
                  question=r.question, options={k: r[f"choice_{k}_arranged"] for k in (1, 2, 3, 4)},
                  reasoning=r.reasoning) for _, r in p2.iterrows()]
-    a.out.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).drop(columns=["reasoning", "options"]).to_csv(a.out / "sample.csv", index=False)
-    order = pd.Series(range(len(rows))).sample(frac=1, random_state=0).tolist()  # batch position carries no information
-    nb = -(-len(rows) // a.batch_size)
-    for b in range(nb):
-        with open(a.out / f"batch_{b:03d}.jsonl", "w") as f:
-            for i in order[b * a.batch_size:(b + 1) * a.batch_size]:
-                f.write(json.dumps({k: rows[i][k] for k in ("id", "phase", "question", "options", "final_answer",
-                                                            "reasoning")}) + "\n")
+    nb = write_batches(rows, a.out, a.batch_size, ("id", "phase", "question", "options", "final_answer", "reasoning"))
     print(f"{len(rows)} traces ({pd.Series([r['is_correct'] for r in rows]).value_counts().to_dict()}) -> {nb} batches in {a.out}")
 
 

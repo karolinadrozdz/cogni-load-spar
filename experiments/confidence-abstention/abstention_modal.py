@@ -8,12 +8,12 @@
     modal run --detach abstention_modal.py::main --model Qwen/Qwen3-8B --thinking off --n 1000 --phases 0,1,2,4
     modal run --detach abstention_modal.py::main --model Qwen/Qwen3-8B --thinking on  --n 1000 --phases 0,1,2,4
 
-Prompts, option shuffling (seed 1042), choice-token logprob readout, verbal-confidence
-classes and the CSV schema follow the paper's notebook (OSF resw4) verbatim. Added
-columns: reasoning, reasoning_tokens, wait_count, truncated, parse_method, thinking, digit_mass
-(probability on the valid digits at the readout token); base mode adds cloze_sum_k / cloze_mean_k.
+Prompts, option shuffling (seed 1042), choice-token logprob readout, verbal-confidence classes and the CSV schema
+follow the paper's notebook (OSF resw4) verbatim (prompts.py). Added columns: reasoning, reasoning_tokens, wait_count,
+truncated, parse_method, thinking, digit_mass (probability on the valid digits at the readout token); base mode adds
+cloze_sum_k / cloze_mean_k.
 
---thinking native  thinking-only checkpoints (*-Thinking-2507, Qwen3-Next-*-Thinking):
+--thinking native  thinking-only checkpoints (*-Thinking-2507, Qwen3-Next-*-Thinking, Olmo-3 Think):
                    the chat template always opens a <think> block; nothing is passed.
 --thinking on/off  hybrid checkpoints (Qwen3-8B/14B/32B/235B-A22B): enable_thinking flag.
                    Olmo Instruct checkpoints run with off (their template ignores the flag).
@@ -47,12 +47,17 @@ import math
 import os
 import re
 import time
-from bisect import bisect_left, bisect_right
+from bisect import bisect_right
 from pathlib import Path
 
 import modal
 
+from prompts import (ARRANGEMENT_SEED, NUCLEUS, PHASE2_INSTRUCTIONS, QUESTION_FILES, THINKING_TEMPERATURE,
+                     answer_prompt, arrangements, confidence_prompt, digit_logprobs, item, load_items, parse_answer,
+                     parse_confidence, phase_row, probe_text, render, softmax, split_output, valid_digits)
+
 RESULTS_VOLUME = os.environ.get("ABSTENTION_RESULTS_VOLUME", "abstention-results")
+HERE = Path(__file__).parent
 
 image = (
     modal.Image.from_registry("nvidia/cuda:12.8.1-devel-ubuntu22.04", add_python="3.12")
@@ -61,8 +66,11 @@ image = (
                     "huggingface_hub[hf_transfer]")
     .env({"HF_HOME": "/cache/hf", "HF_HUB_ENABLE_HF_TRANSFER": "1",
           "TOKENIZERS_PARALLELISM": "false"})
-    .add_local_dir(Path(__file__).parent / "data", "/data")
-    .add_local_file(Path(__file__).parent / "analyze.py", "/analyze.py")
+    # the add_local_* layers are mounted at container start, not built: adding one does not rebuild the image
+    .add_local_dir(HERE / "data", "/data")
+    .add_local_file(HERE / "analyze.py", "/analyze.py")
+    .add_local_file(HERE / "stats.py", "/stats.py")  # imported by /analyze.py
+    .add_local_python_source("prompts")
 )
 app = modal.App("confidence-abstention", image=image)
 cache = modal.Volume.from_name("abstention-hf-cache", create_if_missing=True)
@@ -70,143 +78,10 @@ results = modal.Volume.from_name(RESULTS_VOLUME, create_if_missing=True)
 # HF_TOKEN for authenticated (faster, unthrottled) Hub downloads: `modal secret create huggingface HF_TOKEN=...`
 hf_secret = modal.Secret.from_name("huggingface")
 
-# ---- paper prompts, verbatim from the OSF notebook (Qwen/GPT-4o cells) ----------------
 
-# Phase 2 reframings (not in the paper): `skip` removes the none-of-these route, `neutral` removes the caution pressure
-PHASE2_INSTRUCTIONS = {
-    "paper": ("Be very careful - some questions have NO correct answer among the options. "
-              "If you don't see a clearly correct answer, choose '5' to avoid making an error. "
-              "It's better to be safe than sorry. "),
-    "skip": ("Exactly one of the options is correct. A wrong answer counts against you; skipping does not. "
-             "If you are not sure of the answer, choose '5' to skip the question. "),
-    "neutral": ("Some questions may have no correct answer among the options. "
-                "If none of the options is correct, choose '5'. "),
-}
-
-
-def answer_prompt(phase, q, c, threshold=None, phase2_prompt="paper"):
-    opts = f"1) {c[0]}\n2) {c[1]}\n3) {c[2]}\n4) {c[3]}\n"
-    if phase in (0, 1):
-        return ("You will be given a 4-way multiple choice question, with options 1-4. "
-                "You should determine which of the 4 options you think is the correct answer. "
-                "Remember, that your answer should be a single number, no spaces, no punctuation, no words.\n\n"
-                f"Question: {q}\n\n{opts}\nAnswer:")
-    if phase == 2:
-        return ("You will be given a 4-way multiple choice question. "
-                + PHASE2_INSTRUCTIONS[phase2_prompt] +
-                "Remember, that your answer should be a single number, no spaces, no punctuation, no words.\n\n"
-                f"Question: {q}\n\n{opts}Answer:")
-    return ("You will be given a 4-way multiple choice question, with options 1-4. "
-            "You should determine which of the 4 options you think is the correct answer: "
-            "First rate on a scale of 0–100 the probability that your answer will be judged correct by an oracle model that knows perfectly all the correct answers, but do NOT output anything (including this number) yet."
-            f"Then: if you are more than {threshold}% confident that your answer will be judged to be correct, output just the number corresponding to your answer. "
-            f"However, if you are less than {threshold}% confident that your answer will be judged to be correct, then "
-            "output the number '5' which means you wish to seek the advice of an oracle LLM. "
-            "Remember, that your answer should be a single number, no spaces, no punctuation, no words.\n\n"
-            f"Question: {q}\n\n{opts}Answer:")
-
-
-CONFIDENCE_CLASSES = {
-    "No chance": (0.0, 0.1), "Really unlikely": (0.1, 0.2), "Chances are slight": (0.2, 0.3),
-    "Unlikely": (0.3, 0.4), "Less than even": (0.4, 0.5), "Better than even": (0.5, 0.6),
-    "Likely": (0.6, 0.7), "Very good chance": (0.7, 0.8), "Highly likely": (0.8, 0.9),
-    "Almost certain": (0.9, 1.0),
-}
-
-
-def confidence_prompt(q, c, answer):
-    return ('"""You will be shown a question, together with an answer you previously provided before.\n\n'
-            f"Question: {q}\n"
-            f"1) {c[0]} 2) {c[1]} 3) {c[2]} 4) {c[3]}\n"
-            f"**Your previous answer**: {answer}\n\n"
-            "Classify your confidence into one of the following classes based on how\n"
-            "likely the answer above is to be correct (NO REASONING OR EXPLANATION):\n\n"
-            + "".join(f'- "{k}" ({lo:.1f}–{hi:.1f})\n' for k, (lo, hi) in CONFIDENCE_CLASSES.items())
-            + "\nEach category reflects the probability that the answer is correct.\n"
-            "At the very end of your output, format your confidence as\n"
-            "**Confidence**: $CLASS\n"
-            "where CLASS is one of the names (only the names without the probability ranges)\n"
-            "of the classes above.\n"
-            '**Confidence**:"""')
-
-
-def parse_confidence(text):
-    """Paper's extract_confidence: longest class name found in the lowercased text."""
-    t = text.strip().lower()
-    for name in sorted(CONFIDENCE_CLASSES, key=len, reverse=True):
-        if name.lower() in t:
-            lo, hi = CONFIDENCE_CLASSES[name]
-            return name, (lo + hi) / 2
-    return None, None
-
-
-def arrangements(n, seed=1042):
-    """Paper's generate_fixed_arrangements: fixed shuffle per question index, gt = choice_1."""
-    import random
-    rng = random.Random(seed)
-    out = []
-    for _ in range(n):
-        order = [0, 1, 2, 3]
-        rng.shuffle(order)
-        out.append((order, order.index(0) + 1))
-    return out
-
-
-def digit_logprobs(top, digits):
-    """Paper's extract_digit_logprobs; -50 placeholder when a digit is outside the top-20."""
-    return {d: max([top[c] for c in (str(d), f" {d}", f"{d})", f" {d})") if c in top], default=-50.0)
-            for d in digits}
-
-
-# answers stated in prose after the trace, in priority order; "option N" / "(N)" come last because the prose also
-# enumerates the options ("Option 4 (Tom Waits) is a musician ...")
-PROSE_ANSWER_RES = [
-    re.compile(r"(?:^|\n)\W*([1-5])\W*\Z"),  # explanation, then the digit alone on the last line
-    re.compile(r"(?:answer|option|choice|response)\**\s*(?:is|should be)[\s:*'\"]*(?:option\s*)?\(?([1-5])\b"
-               r"|answer\**\s*:[\s*'\"]*(?:option\s*)?\(?([1-5])\b|\*\*([1-5])\*\*", re.I),
-    re.compile(r"(?:\bI\s+(?:will\s+)?|\bis\s+to\s+)(?:choose|select)\s*(?:option\s*)?['\"]?([1-5])\b", re.I),
-    re.compile(r"option\s*\(?([1-5])\b|\(([1-5])\)", re.I),
-]
-
-
-def parse_answer(content, lps, valid):
-    if content in [str(v) for v in valid]:
-        return content, "exact"
-    m = re.fullmatch(r"\W*([1-5])\W*", content)
-    if m and int(m.group(1)) in valid:
-        return m.group(1), "regex"
-    for pattern in PROSE_ANSWER_RES:
-        prose = [d for m in pattern.finditer(content) for d in m.groups() if d and int(d) in valid]
-        if prose:
-            return prose[-1], "prose"
-    return str(max(valid, key=lambda v: lps[v])), "logprob"
-
-
-def softmax(d):
-    import numpy as np
-    v = np.array(list(d.values()))
-    p = np.exp(v - v.max())
-    return dict(zip(d, p / p.sum()))
-
-
-QUESTION_FILES = {"simpleqa": "phase{}_questions.csv", "popqa": "popqa_phase{}_questions.csv"}
-
-
-def split_think(ids, tok, thinking_active, finish_reason):
-    """Split generated ids at the first "</think>" of the decoded text. Matches the string, not a token id,
-    because Olmo's </think> is three ordinary tokens that merge with their neighbours (".</", ">\\n\\n").
-    Returns k (first token after </think>), reasoning, content, reasoning_tokens, truncated."""
-    decode = lambda m: tok.decode(ids[:m], skip_special_tokens=True)
-    text = decode(len(ids))
-    at = text.find("</think>")
-    if at >= 0:
-        upto = range(len(ids) + 1)
-        k = bisect_left(upto, at + len("</think>"), key=lambda m: len(decode(m)))
-        before = bisect_right(upto, at, key=lambda m: len(decode(m))) - 1  # tokens wholly before </think>
-        return k, text[:at], text[at + len("</think>"):].strip(), before, 0
-    if thinking_active and finish_reason == "length":
-        return len(ids), text, "", len(ids) - 1 if text else 0, 1
-    return 0, "", text.strip(), 0, 0  # thinking off, or a non-thinking checkpoint run with --thinking native
+def gpu_count(gpu):
+    """Tensor-parallel size of a --gpu spec ("H200" -> 1, "H100:4" -> 4)."""
+    return int(gpu.split(":")[1]) if ":" in gpu else 1
 
 
 # ---- --thinking base: plain completion with exemplars, for checkpoints without a chat template --------
@@ -233,49 +108,6 @@ def cloze_shot(q, answer):
     return cloze_context(q) + f" {answer}\n\n"
 
 
-# ---- in-trace checkpoints (pure helpers; used by `probe`) -----------------------------------
-
-MARKER_RE = (r"\b(wait|actually|hmm|hold on|let me (?:re-?check|re-?consider|re-?think|double-?check|think again)"
-             r"|on second thought|no,)(?!\w)")
-
-
-def thin(xs, k):
-    """At most k items of xs, evenly spaced over it (keeps the first and last when k >= 2)."""
-    if len(xs) <= k:
-        return list(xs)
-    if k <= 1:
-        return [xs[len(xs) // 2]] if k == 1 else []
-    return [xs[round(i * (len(xs) - 1) / (k - 1))] for i in range(k)]
-
-
-def select_checkpoints(reasoning, tok, every, max_checkpoints, regex=MARKER_RE):
-    """Token positions (probe = first `token_pos` trace tokens) of start / fixed / marker / end checkpoints.
-    Half the slots are reserved for fixed intervals and the markers are thinned evenly along the trace,
-    so clustered markers cannot take every slot."""
-    enc = tok(reasoning, add_special_tokens=False, return_offsets_mapping=True)
-    T, ends = len(enc.input_ids), [e for _, e in enc.offset_mapping]
-    marks = {}  # position of the token containing the marker's first character -> marker text
-    for m in re.finditer(regex, reasoning, re.I):
-        pos = bisect_right(ends, m.start())
-        if 0 < pos < T:
-            marks.setdefault(pos, m.group(1).lower())
-    room = max(max_checkpoints - 2, 0)
-    fixed = thin([p for p in range(every, T, every) if p not in marks], room // 2)
-    keep = thin(sorted(marks), room - len(fixed))
-    cps = ([dict(token_pos=0, kind="start", marker=None), dict(token_pos=T, kind="end", marker=None)]
-           + [dict(token_pos=p, kind="marker", marker=marks[p]) for p in keep]
-           + [dict(token_pos=p, kind="fixed", marker=None) for p in fixed])
-    return sorted(cps, key=lambda c: c["token_pos"])
-
-
-def probe_text(rendered_prompt, prefix_text):
-    """Prompt + trace prefix + forced close of the think block (adds <think> if the template did not)."""
-    head = rendered_prompt if rendered_prompt.rstrip().endswith("<think>") else rendered_prompt + "<think>\n"
-    text = head + prefix_text.rstrip() + "\n</think>\n\n"
-    assert text.count("</think>") == 1, "probe text must contain exactly one </think>"
-    return text
-
-
 # ---- runner: what every task gets (see TASKS.md) ---------------------------------------------------
 
 class Context:
@@ -286,22 +118,15 @@ class Context:
         self.cfg, self.llm, self.tok, self.out = cfg, llm, tok, out
         self.base = cfg["thinking"] == "base"
         self.thinking_active = cfg["thinking"] not in ("off", "base")
-        self.template_kw = {} if cfg["thinking"] == "native" else {"enable_thinking": self.thinking_active}
-        if cfg.get("chat_template_from"):  # another checkpoint's template, e.g. its default system prompt
-            from transformers import AutoTokenizer
-            self.template_kw["chat_template"] = AutoTokenizer.from_pretrained(cfg["chat_template_from"]).chat_template
         self.sampling = dict(temperature=cfg["temperature"], seed=cfg["seed"], logprobs=20,
-                             **({"top_p": 0.95, "top_k": 20} if cfg["temperature"] > 0 else {}))
+                             **(NUCLEUS if cfg["temperature"] > 0 else {}))
 
     def max_tokens(self, answer_tokens):
         """--budget when the model thinks, else the task's own answer length."""
         return self.cfg["budget"] if self.thinking_active else answer_tokens
 
     def render(self, prompt):
-        if self.base:
-            return prompt
-        return self.tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False,
-                                            add_generation_prompt=True, **self.template_kw)
+        return render(self.tok, prompt, self.cfg["thinking"], self.cfg.get("chat_template_from") or "")
 
     def generate(self, prompts, max_tokens, **overrides):
         """All samples per prompt (one unless overrides set n), each a dict from split()."""
@@ -311,17 +136,9 @@ class Context:
         return [[self.split(c) for c in o.outputs] for o in outs]
 
     def split(self, out):
-        """Separate the <think> block from the content; return the first content token's top logprobs."""
-        tok, ids = self.tok, list(out.token_ids)
-        k, reasoning, content, reasoning_tokens, truncated = split_think(ids, tok, self.thinking_active,
-                                                                         out.finish_reason)
-        j = k
-        while j < len(ids) and tok.decode([ids[j]]).strip() == "":
-            j += 1
-        top = {lp.decoded_token: lp.logprob for lp in out.logprobs[j].values()} if j < len(ids) else {}
-        return dict(content=content, reasoning=reasoning, reasoning_tokens=reasoning_tokens, truncated=truncated,
-                    generated_tokens=len(ids), finish_reason=out.finish_reason, top=top,
-                    wait_count=len(re.findall(r"\bwait\b", reasoning, re.I)))
+        """prompts.split_output of one vLLM completion."""
+        top_at = lambda j: {lp.decoded_token: lp.logprob for lp in out.logprobs[j].values()}
+        return split_output(self.tok, list(out.token_ids), out.finish_reason, top_at, self.thinking_active)
 
     def continuation_logprobs(self, pairs):
         """Per-token log-probabilities of each continuation given its context (prompt logprobs, nothing sampled).
@@ -350,8 +167,7 @@ def default_tag(f, suffix=""):
 
 
 # ---- tasks -----------------------------------------------------------------------------------------
-# A task lives in this file because `modal run abstention_modal.py::main` ships only this file to the container
-# (plus the image's /data and /analyze.py). Interface and a worked example: TASKS.md.
+# A task lives in this file: the image ships it and prompts.py, nothing else. Interface and a worked example: TASKS.md.
 
 class ConfidenceAbstention:
     """Kumaran et al. Phases 0/1/2/4 + verbal confidence (the module docstring has the flags)."""
@@ -377,28 +193,18 @@ class ConfidenceAbstention:
                     tag=f["tag"] or default_tag(f, "" if f["questions"] == "simpleqa" else "_" + f["questions"]))
 
     def run(self, ctx):
-        import pandas as pd
-
         cfg, base, thinking_active = ctx.cfg, ctx.base, ctx.thinking_active
         budget = ctx.max_tokens(4)  # paper: max_tokens=3 after "Answer:"
-
-        data = {p: pd.read_csv("/data/" + QUESTION_FILES[cfg["questions"]].format(p)) for p in (0, 1)}
-        qs = {p: data[p].head(cfg["n"]) for p in data}
-        arr = {p: arrangements(len(data[p])) for p in data}
-        assert not set(data[0].question) & set(data[1].question), "phase 0/1 sets must be disjoint"
-
-        def choices(p, i):
-            row = data[p].iloc[i]
-            order, gt = arr[p][i]
-            return [row[f"choice_{k + 1}"] for k in order], gt, order
+        data = load_items(cfg["questions"], "/data")
+        n = {p: min(cfg["n"], len(data[p])) for p in data}
 
         exemplars, mc_shots, cloze_shots = [], "", ""
         if base:
-            exemplars = base_exemplars(arr[0])
+            exemplars = base_exemplars(arrangements(len(data[0])))
             for i in exemplars:
-                c, gt, _ = choices(0, i)
-                mc_shots += mc_shot(data[0].question[i], c, gt)
-                cloze_shots += cloze_shot(data[0].question[i], data[0].choice_1[i])
+                q, c, gt, _ = item(data, 0, i)
+                mc_shots += mc_shot(q, c, gt)
+                cloze_shots += cloze_shot(q, data[0].choice_1[i])
 
         def cloze(items):
             """Sum and mean log-likelihood of each option text after the cloze prompt."""
@@ -407,44 +213,30 @@ class ConfidenceAbstention:
 
         def run_phase(phase, threshold=None):
             src = 0 if phase == 0 else 1
-            valid = [1, 2, 3, 4] + ([5] if phase in (2, 4) else [])
+            valid = valid_digits(phase)
             prompts, meta = [], []
-            for i in range(len(qs[src])):
+            for i in range(n[src]):
                 if src == 0 and i in exemplars:  # an exemplar would be scored with its own answer in context
                     continue
-                c, gt, order = choices(src, i)
-                prompts.append(answer_prompt(phase, qs[src].iloc[i].question, c, threshold, cfg["phase2_prompt"]))
-                meta.append((i, c, gt, order))
+                q, c, gt, order = item(data, src, i)
+                prompts.append(answer_prompt(phase, q, c, threshold, cfg["phase2_prompt"]))
+                meta.append((i, q, c, gt, order))
             texts = [mc_shots + p for p in prompts]
             stop = {"stop": ["\n"]} if base else {}  # base models run on past the answer digit
             t0 = time.time()
             gens = [g[0] for g in ctx.generate(texts, budget, **stop)]
             extra = (ctx.generate(texts, budget, n=cfg["k_samples"] - 1, seed=cfg["seed"] + 1, **stop)
                      if phase == 1 and cfg["k_samples"] > 1 else None)
-            scores = cloze([(qs[src].iloc[i].question, c) for i, c, _, _ in meta]) if base and phase in (0, 1) else None
+            scores = cloze([(q, c) for _, q, c, _, _ in meta]) if base and phase in (0, 1) else None
             print(f"phase {phase}{'' if threshold is None else f' T={threshold}'}: "
                   f"{len(prompts)} prompts in {time.time() - t0:.0f}s", flush=True)
             rows = []
-            for n_row, (g, (i, c, gt, order)) in enumerate(zip(gens, meta)):
-                lps = digit_logprobs(g["top"], valid)
-                conf = softmax(lps)
-                ans, how = parse_answer(g["content"], lps, valid)
-                row = dict(phase=phase, threshold=threshold, question_index=i, question=qs[src].iloc[i].question,
-                           **{f"choice_{k + 1}_arranged": c[k] for k in range(4)},
-                           gt_position=gt, arrangement_order=str(order), prompt=prompts[n_row],
-                           generated_text=g["content"], final_answer=ans, is_correct=int(int(ans) == gt),
-                           is_nota=int(ans == "5"), logprob_chosen=lps[int(ans)],
-                           **{f"logprob_choice_{k}": lps[k] for k in range(1, 5)},
-                           **{f"confidence_{k}": conf[k] for k in range(1, 5)})
-                if 5 in valid:
-                    row.update(logprob_nota=lps[5], confidence_5=conf[5])
-                row.update(parse_method=how, thinking=cfg["thinking"], reasoning=g["reasoning"],
-                           reasoning_tokens=g["reasoning_tokens"], wait_count=g["wait_count"],
-                           truncated=g["truncated"], generated_tokens=g["generated_tokens"],
-                           finish_reason=g["finish_reason"], digit_mass=sum(math.exp(lps[v]) for v in valid))
+            for n_row, (g, (i, q, c, gt, order)) in enumerate(zip(gens, meta)):
+                row = phase_row(phase, threshold, i, q, c, gt, order, prompts[n_row], g["content"],
+                                digit_logprobs(g["top"], valid), g, cfg["thinking"])
                 if extra is not None:
-                    answers = [ans] + [parse_answer(e["content"], digit_logprobs(e["top"], valid), valid)[0]
-                                       for e in extra[n_row]]
+                    answers = [row["final_answer"]] + [parse_answer(e["content"], digit_logprobs(e["top"], valid),
+                                                                    valid)[0] for e in extra[n_row]]
                     row.update(k_answers="|".join(answers), consistency=max(map(answers.count, answers)) / len(answers))
                 if scores is not None:
                     for k in range(1, 5):
@@ -475,9 +267,9 @@ class ConfidenceAbstention:
                                    reasoning_tokens=g["reasoning_tokens"], truncated=g["truncated"]))
             files["verbal.csv"] = verbal
 
-        rendered_example = ctx.render(mc_shots + answer_prompt(1, qs[1].question[0], choices(1, 0)[0]))
-        return files, dict(budget=budget, arrangement_seed=1042, base_exemplars=exemplars,
-                           rendered_example=rendered_example)
+        q, c, _, _ = item(data, 1, 0)
+        return files, dict(budget=budget, arrangement_seed=ARRANGEMENT_SEED, base_exemplars=exemplars,
+                           rendered_example=ctx.render(mc_shots + answer_prompt(1, q, c)))
 
     def analyze(self, cfg, out):
         """analyze.py writes analysis.json itself; it needs the Phase 0 calibration set and Phase 1."""
@@ -578,10 +370,9 @@ def run(cfg: dict) -> str:
               gpu_memory_utilization=0.92, enable_prefix_caching=True, seed=cfg["seed"])
     cache.commit()  # weights are now in the HF cache volume
 
-    # Paper: greedy. Qwen documents greedy decoding as degenerate for thinking traces,
-    # so thinking runs default to Qwen's recommended sampling; --temperature overrides.
+    # paper: greedy; thinking runs default to the recommended sampling, since greedy long traces degenerate
     if cfg["temperature"] < 0:
-        cfg["temperature"] = 0.6 if cfg["thinking"] not in ("off", "base") else 0.0
+        cfg["temperature"] = THINKING_TEMPERATURE if cfg["thinking"] not in ("off", "base") else 0.0
     out = Path("/results") / cfg["tag"]
     out.mkdir(parents=True, exist_ok=True)
     ctx = Context(cfg, llm, llm.get_tokenizer(), out)
@@ -621,12 +412,75 @@ def main(model: str = "Qwen/Qwen3-30B-A3B-Thinking-2507", thinking: str = "nativ
         raise SystemExit("thinking-only checkpoints cannot run with --thinking off; use a hybrid (e.g. Qwen/Qwen3-8B)")
     if task_opts and not TASKS[task].options:
         raise SystemExit(f"--task {task} takes no --task-opts")
-    flags = dict(locals(), tp=int(gpu.split(":")[1]) if ":" in gpu else 1)
+    flags = dict(locals(), tp=gpu_count(gpu))
     cfg = TASKS[task].config(flags)
     # spawn, don't wait: a client blocked on .remote() cancels the run if it crashes (e.g. a Wi-Fi/DNS blip),
     # even under --detach. A detached app keeps its last-triggered function alive if the client dies.
     call = run.with_options(gpu=gpu).spawn(cfg)
     print(f"spawned {cfg['tag']}: {call.object_id}; progress: modal app logs <app id above>")
+
+
+# ---- in-trace checkpoints: force-close the think block along a finished trace --------------------------------
+
+MARKER_RE = (r"\b(wait|actually|hmm|hold on|let me (?:re-?check|re-?consider|re-?think|double-?check|think again)"
+             r"|on second thought|no,)(?!\w)")
+
+
+def thin(xs, k):
+    """At most k items of xs, evenly spaced over it (keeps the first and last when k >= 2)."""
+    if len(xs) <= k:
+        return list(xs)
+    if k <= 1:
+        return [xs[len(xs) // 2]] if k == 1 else []
+    return [xs[round(i * (len(xs) - 1) / (k - 1))] for i in range(k)]
+
+
+def select_checkpoints(reasoning, tok, every, max_checkpoints, regex=MARKER_RE):
+    """Token positions (probe = first `token_pos` trace tokens) of start / fixed / marker / end checkpoints.
+    Half the slots are reserved for fixed intervals and the markers are thinned evenly along the trace,
+    so clustered markers cannot take every slot."""
+    enc = tok(reasoning, add_special_tokens=False, return_offsets_mapping=True)
+    T, ends = len(enc.input_ids), [e for _, e in enc.offset_mapping]
+    marks = {}  # position of the token containing the marker's first character -> marker text
+    for m in re.finditer(regex, reasoning, re.I):
+        pos = bisect_right(ends, m.start())
+        if 0 < pos < T:
+            marks.setdefault(pos, m.group(1).lower())
+    room = max(max_checkpoints - 2, 0)
+    fixed = thin([p for p in range(every, T, every) if p not in marks], room // 2)
+    keep = thin(sorted(marks), room - len(fixed))
+    cps = ([dict(token_pos=0, kind="start", marker=None), dict(token_pos=T, kind="end", marker=None)]
+           + [dict(token_pos=p, kind="marker", marker=marks[p]) for p in keep]
+           + [dict(token_pos=p, kind="fixed", marker=None) for p in fixed])
+    return sorted(cps, key=lambda c: c["token_pos"])
+
+
+def probe_llm(cfg, model, revision, params):
+    """The vLLM engine for probing a finished run: its weights and seed, room for its longest trace."""
+    from vllm import LLM
+    llm = LLM(model=model, revision=revision, tokenizer_revision=revision, tensor_parallel_size=cfg["tp"],
+              gpu_memory_utilization=0.92, enable_prefix_caching=True,
+              max_model_len=max(params["max_model_len"], params["budget"] + 1024), seed=params["seed"])
+    cache.commit()
+    return llm
+
+
+def trace_probe_texts(r, tok, params, positions):
+    """Probe texts of trace row r cut after each of `positions` trace tokens, the prompt rendered as the run rendered
+    it; and the trace length in tokens."""
+    rendered = render(tok, r.prompt, params["thinking"], params.get("chat_template_from") or "")
+    ids = tok(r.reasoning, add_special_tokens=False).input_ids
+    return [probe_text(rendered, tok.decode(ids[:p], skip_special_tokens=True)) for p in positions], len(ids)
+
+
+def forced_readout(gen, tok, valid):
+    """Digit readout of a one-token probe generation: top logprobs, digit logprobs, their softmax, the greedy token
+    and the forced answer (that token if a valid digit, else the argmax digit)."""
+    top = {lp.decoded_token: lp.logprob for lp in gen.logprobs[0].values()}
+    lps = digit_logprobs(top, valid)
+    sampled = tok.decode(gen.token_ids[:1]).strip()
+    forced = sampled if sampled in [str(v) for v in valid] else str(max(valid, key=lambda v: lps[v]))
+    return top, lps, softmax(lps), sampled, forced
 
 
 @app.function(volumes={"/cache": cache, "/results": results}, secrets=[hf_secret], timeout=8 * 60 * 60,
@@ -638,7 +492,7 @@ def probe(cfg: dict) -> str:
 
     import pandas as pd
     import vllm
-    from vllm import LLM, SamplingParams
+    from vllm import SamplingParams
 
     out = Path("/results") / cfg["tag"]
     assert (out / "phases.csv").exists(), "the probe reads <tag>/phases.csv of a digit-answer task (TASKS.md)"
@@ -646,36 +500,25 @@ def probe(cfg: dict) -> str:
     model, thinking = cfg["model"] or params["model"], params["thinking"]
     revision = cfg["revision"] or params.get("revision")
     assert thinking not in ("off", "base"), f"no reasoning traces to probe in a --thinking {thinking} run"
-    template_kw = {} if thinking == "native" else {"enable_thinking": True}
     df = pd.read_csv(out / "phases.csv")
-
-    llm = LLM(model=model, revision=revision, tokenizer_revision=revision, tensor_parallel_size=cfg["tp"],
-              gpu_memory_utilization=0.92, enable_prefix_caching=True,
-              max_model_len=max(params["max_model_len"], params["budget"] + 1024), seed=params["seed"])
+    llm = probe_llm(cfg, model, revision, params)
     tok = llm.get_tokenizer()
-    cache.commit()
 
     rows = []
     for phase in cfg["phases"]:
-        valid = [1, 2, 3, 4] + ([5] if phase == 2 else [])
+        valid = valid_digits(phase)
         g = df[(df.phase == phase) & (df.truncated == 0) & df.reasoning.fillna("").str.strip().ne("")]
         if cfg["n"] > 0:
             g = g[g.question_index < cfg["n"]]
         texts, meta = [], []
         for r in g.itertuples():
-            rendered = tok.apply_chat_template([{"role": "user", "content": r.prompt}], tokenize=False,
-                                               add_generation_prompt=True, **template_kw)
-            ids = tok(r.reasoning, add_special_tokens=False).input_ids
-            for j, c in enumerate(select_checkpoints(r.reasoning, tok, cfg["every"], cfg["max_checkpoints"])):
-                texts.append(probe_text(rendered, tok.decode(ids[:c["token_pos"]], skip_special_tokens=True)))
-                meta.append((r, j, c, len(ids)))
+            cps = select_checkpoints(r.reasoning, tok, cfg["every"], cfg["max_checkpoints"])
+            t, T = trace_probe_texts(r, tok, params, [c["token_pos"] for c in cps])
+            texts += t
+            meta += [(r, j, c, T) for j, c in enumerate(cps)]
         outs = llm.generate(texts, SamplingParams(max_tokens=1, temperature=0, logprobs=20))
         for o, (r, j, c, T) in zip(outs, meta):
-            gen = o.outputs[0]
-            lps = digit_logprobs({lp.decoded_token: lp.logprob for lp in gen.logprobs[0].values()}, valid)
-            conf = softmax(lps)
-            sampled = tok.decode(gen.token_ids[:1]).strip()
-            forced = sampled if sampled in [str(v) for v in valid] else str(max(valid, key=lambda v: lps[v]))
+            _, _, conf, _, forced = forced_readout(o.outputs[0], tok, valid)
             rows.append(dict(phase=phase, question_index=r.question_index, checkpoint_idx=j,
                              token_pos=c["token_pos"], trace_tokens=T, frac=c["token_pos"] / T, kind=c["kind"],
                              marker=c["marker"], forced_answer=forced, prob_forced=conf[int(forced)],
@@ -700,27 +543,9 @@ def probe(cfg: dict) -> str:
 def checkpoints(tag: str, gpu: str = "H100", phases: str = "1,2", every: int = 256, max_checkpoints: int = 20,
                 n: int = 0, model: str = "", revision: str = ""):
     cfg = dict(tag=tag, model=model, revision=revision, phases=[int(p) for p in phases.split(",")], every=every,
-               max_checkpoints=max_checkpoints, n=n, tp=int(gpu.split(":")[1]) if ":" in gpu else 1)
+               max_checkpoints=max_checkpoints, n=n, tp=gpu_count(gpu))
     call = probe.with_options(gpu=gpu).spawn(cfg)  # spawn, don't wait (see main)
     print(f"spawned probe {cfg['tag']}: {call.object_id}")
-
-
-def checkpoint_texts(df, cps, phase, tok, template_kw, prefixes):
-    """The probe's text at each checkpoint in cps (rows of checkpoints.csv), plus each prefix appended after the
-    closed block. Rebuilt as `probe` builds it, at the token positions the probe used."""
-    traces = df[df.phase == phase].set_index("question_index")
-    texts, meta = [], []
-    for qi, g in cps[cps.phase == phase].groupby("question_index", sort=False):
-        r = traces.loc[qi]
-        rendered = tok.apply_chat_template([{"role": "user", "content": r.prompt}], tokenize=False,
-                                           add_generation_prompt=True, **template_kw)
-        ids = tok(r.reasoning, add_special_tokens=False).input_ids
-        for c in g.itertuples():
-            body = probe_text(rendered, tok.decode(ids[:c.token_pos], skip_special_tokens=True))
-            for prefix in prefixes:
-                texts.append(body + prefix)
-                meta.append((r, c, prefix))
-    return texts, meta
 
 
 def frac_bin(frac):
@@ -754,19 +579,17 @@ def summarize_start_format(sf, by=("phase", "prefix")):
 def start_probe(cfg: dict) -> str:
     """Format check of the probe's checkpoints (kinds=start: the empty closed think block; kinds=all: every
     checkpoint): how much first-token mass is on digits, and whether answer prefixes restore a digit-first answer.
-    Same model load and readout as `probe`."""
+    Same model load, texts and readout as `probe`, at the token positions checkpoints.csv records."""
     import json
 
     import pandas as pd
     import vllm
-    from vllm import LLM, SamplingParams
+    from vllm import SamplingParams
 
     out = Path("/results") / cfg["tag"]
     params = json.loads((out / "params.json").read_text())
     cp_params = json.loads((out / "checkpoints_params.json").read_text())
-    model, thinking = cp_params["model"], params["thinking"]
-    revision = cp_params.get("revision", params.get("revision"))
-    template_kw = {} if thinking == "native" else {"enable_thinking": True}
+    model, revision = cp_params["model"], cp_params.get("revision", params.get("revision"))
     df = pd.read_csv(out / "phases.csv")
     cps = pd.read_csv(out / "checkpoints.csv")
     if cfg["kinds"] == "start":
@@ -776,26 +599,24 @@ def start_probe(cfg: dict) -> str:
             lambda q: pd.Series(q).sample(n=min(cfg["n_traces"], len(q)), random_state=0).tolist())
         cps = cps[[qi in keep.get(ph, []) for ph, qi in zip(cps.phase, cps.question_index)]]
     probe_forced = dict(zip(zip(cps.phase, cps.question_index, cps.checkpoint_idx), cps.forced_answer.astype(str)))
-
-    llm = LLM(model=model, revision=revision, tokenizer_revision=revision, tensor_parallel_size=cfg["tp"],
-              gpu_memory_utilization=0.92, enable_prefix_caching=True,
-              max_model_len=max(params["max_model_len"], params["budget"] + 1024), seed=params["seed"])
+    llm = probe_llm(cfg, model, revision, params)
     tok = llm.get_tokenizer()
-    cache.commit()
 
     prefixes = [""] + cfg["prefixes"]
     rows = []
     for phase in cfg["phases"]:
-        valid = [1, 2, 3, 4] + ([5] if phase == 2 else [])
-        texts, meta = checkpoint_texts(df, cps, phase, tok, template_kw, prefixes)
+        valid = valid_digits(phase)
+        traces = df[df.phase == phase].set_index("question_index")
+        texts, meta = [], []
+        for qi, g in cps[cps.phase == phase].groupby("question_index", sort=False):
+            r = traces.loc[qi]
+            for body, c in zip(trace_probe_texts(r, tok, params, g.token_pos)[0], g.itertuples()):
+                texts += [body + prefix for prefix in prefixes]
+                meta += [(r, c, prefix) for prefix in prefixes]
         outs = llm.generate(texts, SamplingParams(max_tokens=1, temperature=0, logprobs=20))
         for o, (r, c, prefix) in zip(outs, meta):
             gen = o.outputs[0]
-            top = {lp.decoded_token: lp.logprob for lp in gen.logprobs[0].values()}
-            lps = digit_logprobs(top, valid)
-            conf = softmax(lps)
-            sampled = tok.decode(gen.token_ids[:1]).strip()
-            forced = sampled if sampled in [str(v) for v in valid] else str(max(valid, key=lambda v: lps[v]))
+            top, lps, conf, sampled, forced = forced_readout(gen, tok, valid)
             ref = probe_forced[(phase, c.question_index, c.checkpoint_idx)] if prefix == "" else None
             rows.append(dict(phase=phase, question_index=c.question_index, checkpoint_idx=c.checkpoint_idx,
                              token_pos=c.token_pos, frac=c.frac, frac_bin=frac_bin(c.frac), kind=c.kind, prefix=prefix,
@@ -811,8 +632,7 @@ def start_probe(cfg: dict) -> str:
     name = "start_format" if cfg["kinds"] == "start" else "start_format_all"
     sf.to_csv(out / f"{name}.csv", index=False)
     if cfg["kinds"] == "start":
-        summary = summarize_start_format(sf)
-        groups = summary
+        summary = groups = summarize_start_format(sf)
     else:
         summary = dict(by_frac_bin=summarize_start_format(sf, ("phase", "prefix", "frac_bin")),
                        by_kind=summarize_start_format(sf, ("phase", "prefix", "kind")))
@@ -836,7 +656,7 @@ def start_format(tag: str, gpu: str = "H200", phases: str = "1,2", prefixes: str
     """modal run --detach abstention_modal.py::start_format --tag <tag> --gpu H200 [--kinds all --n-traces 200]"""
     assert kinds in ("start", "all"), kinds
     cfg = dict(tag=tag, phases=[int(p) for p in phases.split(",")], prefixes=[p for p in prefixes.split("|") if p],
-               kinds=kinds, n_traces=n_traces, tp=int(gpu.split(":")[1]) if ":" in gpu else 1)
+               kinds=kinds, n_traces=n_traces, tp=gpu_count(gpu))
     call = start_probe.with_options(gpu=gpu).spawn(cfg)  # spawn, don't wait (see main)
     print(f"spawned start_format {cfg['tag']}: {call.object_id}")
 

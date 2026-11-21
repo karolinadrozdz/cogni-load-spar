@@ -12,13 +12,11 @@ from sklearn.metrics import cohen_kappa_score
 
 import summarize
 
-RUN = Path(sys.argv[1])
-summarize.J = J = RUN / "trace_judging_answered"
 
-
-def main():
-    df, a, b = summarize.merge_labels(pd.read_csv(J / "sample.csv").set_index("id"))
-    p = pd.read_csv(RUN / "phases.csv")
+def main(run):
+    J = run / "trace_judging_answered"
+    df, a, b = summarize.merge_labels(J, pd.read_csv(J / "sample.csv").set_index("id"))
+    p = pd.read_csv(run / "phases.csv")
     p2 = p[(p.phase == 2) & (p.truncated == 0)]
     answered = p2[p2.is_nota == 0]
     stratum_n = answered.is_correct.value_counts()
@@ -50,4 +48,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    main(Path(sys.argv[1]))

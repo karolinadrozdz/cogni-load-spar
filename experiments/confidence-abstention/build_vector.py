@@ -1,5 +1,5 @@
-"""Confidence direction per layer (every 4th, covering the gate sweep) from a no-trace run, as in the paper's released
-notebook (Kumaran et al. 2026, Cell B calculate_steering_vectors), its controls, and the eval set.
+"""Confidence direction per layer (the layers steering_modal.vector_layers picks) from a no-trace run, as in the
+paper's released notebook (Kumaran et al. 2026, Cell B calculate_steering_vectors), its controls, and the eval set.
 
     python build_vector.py results/steer-<model>-<tag>     # reads notrace_phases.csv, construction_phases.csv, hiddens.pt
 
@@ -8,9 +8,10 @@ Construction set: no-trace Phase 2 prompts on the Phase 0 questions. margin = ma
 five digit log-probs / tau, tau fitted on Phase 0. Among correct trials, walk the 75 highest-margin (descending) and the
 75 lowest (ascending), keeping a trial only while fewer than int(25 * 0.28) = 7 of its group chose the same option,
 until 25 each. v_L = mean(high) - mean(low), stored as a unit vector with scale_L = 0.03 * mean ||h_L|| over all
-construction trials. Controls: `random` (one unit Gaussian, seed 0), random_0 .. random_9 (seeds 0-9) and `shuffled` (two pseudo-groups of 12-13 real high
-plus 13-12 real low items, seed 0, with its component along v_L removed), same scale_L. Eval set: 150 correct + 150 incorrect Phase 1 items by the unsteered
-no-trace answer, seed 0, stored in shuffled order so a prefix is mixed. Writes vectors.pt and eval_items.json.
+construction trials. Controls: `random` (one unit Gaussian, seed 0), random_0 .. random_9 (seeds 0-9) and `shuffled`
+(two pseudo-groups of 12-13 real high plus 13-12 real low items, seed 0, with its component along v_L removed), same
+scale_L. Eval set: 150 correct + 150 incorrect Phase 1 items by the unsteered no-trace answer, seed 0, stored in
+shuffled order so a prefix is mixed. Writes vectors.pt and eval_items.json.
 
 Pre-trace runs (pretrace_items.csv present; the pretrace stage writes it with eval_items.json and pretrace_hiddens.pt):
 build_pretrace. Labels from the harness run's Phase 1 k-sample consistency (sample 1 is the Phase 1 answer):
@@ -30,6 +31,7 @@ import pandas as pd
 import torch
 
 from analyze import LP, fit_tau
+from stats import resamples, roc_auc, softmax_rows
 
 
 def select(cands, n_group, cap, by="final_answer"):
@@ -50,22 +52,9 @@ def balanced_split(high, low, seed=0):
     return np.concatenate([hp[:k], lp[k:]]).tolist(), np.concatenate([hp[k:], lp[:k]]).tolist()
 
 
-def directions(h, layers, pos, high, low, scale_rows, norm_frac=0.03):
-    """real = unit mean(high) - mean(low) per layer; controls `random` and `shuffled` (orthogonal to real);
-    scale_L = norm_frac * mean ||h_L|| over scale_rows. h: (layers, items, hidden), pos: question_index -> item."""
-    rows = lambda qs: [pos[q] for q in qs]
-    diff = lambda hi, lo: {L: h[k, rows(hi)].mean(0) - h[k, rows(lo)].mean(0) for k, L in enumerate(layers)}
-    unit = lambda d: {L: v / v.norm() for L, v in d.items()}
-    pseudo = balanced_split(high, low)
-    noise = torch.randn(h.shape[-1], generator=torch.Generator().manual_seed(0))
-    raw = diff(high, low)
-    real = unit(raw)
-    # orthogonalised so the control shares no component with the real direction
-    shuffled = unit({L: d - (d @ real[L]) * real[L] for L, d in diff(*pseudo).items()})
-    return dict(layers=layers, real=real, shuffled=shuffled, random={L: noise / noise.norm() for L in layers},
-                **random_directions(h.shape[-1], layers),
-                scale={L: norm_frac * float(h[k, scale_rows].norm(dim=-1).mean()) for k, L in enumerate(layers)},
-                high=high, low=low, pseudo=pseudo), raw
+def unit(d):
+    """layer -> vector, each scaled to unit norm (float32)."""
+    return {L: v.float() / v.float().norm() for L, v in d.items()}
 
 
 def random_directions(dim, layers, n=10):
@@ -75,6 +64,23 @@ def random_directions(dim, layers, n=10):
         noise = torch.randn(dim, generator=torch.Generator().manual_seed(s))
         out[f"random_{s}"] = {L: noise / noise.norm() for L in layers}
     return out
+
+
+def directions(h, layers, pos, high, low, scale_rows, norm_frac=0.03):
+    """real = unit mean(high) - mean(low) per layer; controls `random` (= random_0), random_0..9 and `shuffled`
+    (orthogonal to real); scale_L = norm_frac * mean ||h_L|| over scale_rows. h: (layers, items, hidden),
+    pos: question_index -> item."""
+    rows = lambda qs: [pos[q] for q in qs]
+    diff = lambda hi, lo: {L: h[k, rows(hi)].mean(0) - h[k, rows(lo)].mean(0) for k, L in enumerate(layers)}
+    pseudo = balanced_split(high, low)
+    raw = diff(high, low)
+    real = unit(raw)
+    # orthogonalised so the control shares no component with the real direction
+    shuffled = unit({L: d - (d @ real[L]) * real[L] for L, d in diff(*pseudo).items()})
+    return dict(layers=layers, real=real, shuffled=shuffled, random=random_directions(h.shape[-1], layers, 1)["random_0"],
+                **random_directions(h.shape[-1], layers),
+                scale={L: norm_frac * float(h[k, scale_rows].norm(dim=-1).mean()) for k, L in enumerate(layers)},
+                high=high, low=low, pseudo=pseudo), raw
 
 
 def print_vectors(vectors, raw):
@@ -135,7 +141,6 @@ def is_low(df):
 def cv_auroc(h, pos, con, layers, folds=5):
     """Mean held-out AUROC per layer, folds over construction items (seed 0): direction = mean(high) - mean(low)
     over the training folds' high and low items, scored on the held-out fold's high and low items."""
-    from sklearn.metrics import roc_auc_score
     fold = np.random.default_rng(0).permutation(len(con)) % folds
     lab = con[(con.label == "high") | is_low(con)]
     lab_fold = fold[np.flatnonzero((con.label == "high") | is_low(con))]
@@ -146,15 +151,14 @@ def cv_auroc(h, pos, con, layers, folds=5):
         tr, te = lab_fold != f, lab_fold == f
         for k, L in enumerate(layers):
             v = h[k, rows[tr & y]].mean(0) - h[k, rows[tr & ~y]].mean(0)
-            out[L].append(roc_auc_score(y[te], (h[k, rows[te]] @ v).numpy()))
+            out[L].append(roc_auc(y[te], (h[k, rows[te]] @ v).numpy()))
     return {L: float(np.mean(a)) for L, a in out.items()}
 
 
 def bootstrap_auroc(y, score, reps=1000, seed=0):
-    from sklearn.metrics import roc_auc_score
-    idx = np.random.default_rng(seed).integers(0, len(y), (reps, len(y)))
-    boots = [roc_auc_score(y[i], score[i]) for i in idx if 0 < y[i].sum() < len(i)]
-    return tuple(float(x) for x in np.quantile(boots, [0.025, 0.975]))
+    """Bootstrap 95% CI of AUROC(score) for y (resamples with one class skipped)."""
+    boots = [roc_auc(y[i], score[i]) for i in resamples(len(y), reps, seed)]
+    return tuple(float(x) for x in np.nanquantile(boots, [0.025, 0.975]))
 
 
 def build_pretrace(run, n_group=70, min_group=50, max_choice=0.28, norm_frac=0.03, valid_lower=0.55):
@@ -164,7 +168,6 @@ def build_pretrace(run, n_group=70, min_group=50, max_choice=0.28, norm_frac=0.0
     for high vs low (primary) and high vs all mixed, Spearman with log(1 + s_pop), abstained - answered projection in
     SD units; bootstrap 95% CI of the primary AUROC at L*, valid iff its lower bound > valid_lower."""
     from scipy.stats import spearmanr
-    from sklearn.metrics import roc_auc_score
     run = Path(run)
     items = pd.read_csv(run / "pretrace_items.csv")
     evals = json.loads((run / "eval_items.json").read_text())["question_index"]
@@ -188,8 +191,8 @@ def build_pretrace(run, n_group=70, min_group=50, max_choice=0.28, norm_frac=0.0
     validity, proj = {}, {}
     for k, L in enumerate(hid["layers"]):
         p = proj[L] = (h[k, rows] @ vectors["real"][L]).numpy()
-        validity[L] = dict(cv_auroc=cv[L], auroc=float(roc_auc_score(y[primary], p[primary])),
-                           auroc_all_mixed=float(roc_auc_score(y[mixed], p[mixed])),
+        validity[L] = dict(cv_auroc=cv[L], auroc=float(roc_auc(y[primary], p[primary])),
+                           auroc_all_mixed=float(roc_auc(y[mixed], p[mixed])),
                            spearman_pop=float(spearmanr(p, np.log1p(ev.s_pop)).statistic),
                            abstain_d=float((p[nota].mean() - p[~nota].mean()) / p.std()))
     ci = bootstrap_auroc(y[primary], proj[L_star][primary])
@@ -224,7 +227,6 @@ def build_decision(run, transfer, pre=None, norm_frac=0.03):
     hid = torch.load(run / "decision_hiddens.pt")
     items = pd.read_csv(run / "decision_items.csv").set_index("question_index").loc[hid["question_index"]]
     h, layers = hid["h"].float(), hid["layers"]
-    unit = lambda d: {L: v.float() / v.float().norm() for L, v in d.items()}
     contrast = lambda hi, lo: unit({L: h[k, hi].mean(0) - h[k, lo].mean(0) for k, L in enumerate(layers)})
 
     def shuffled(hi, lo):
@@ -267,9 +269,7 @@ def build(run, n_group=25, n_eval_cell=150, multiplier=3, max_choice=0.28, norm_
     tau = fit_tau(p0, p0.is_correct.to_numpy())
 
     con = pd.read_csv(run / "construction_phases.csv")
-    z = con[LP + ["logprob_nota"]].to_numpy() / tau
-    p = np.exp(z - z.max(1, keepdims=True))
-    p /= p.sum(1, keepdims=True)
+    p = softmax_rows(con[LP + ["logprob_nota"]].to_numpy() / tau)
     con["p_best"], con["p5"] = p[:, :4].max(1), p[:, 4]
     con["margin"] = con.p_best - con.p5
 

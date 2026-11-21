@@ -16,18 +16,14 @@ import pandas as pd
 import statsmodels.formula.api as smf
 from scipy.stats import rankdata, spearmanr
 
-from analyze_sweep import auroc, bootstrap
+from analyze import kept
+from runs import LENGTH_PROBE_RUNS, LENGTH_QWEN_PROXY, LENGTH_ROUTE_RUNS, LENGTH_RUN_SETS
+from stats import auroc, bootstrap
 
 R = Path(__file__).parent / "results"
 OUT = R / "sweep"
 REPS = 1000
-THINK_POPQA = ["olmo32b-popqa-think-" + s for s in [
-    "sft-1e-4-step2000", "sft-1e-4-step6000", "sft-main", "dpo", "rl-step0050", "rl-step0250", "rl-step0500",
-    "rl-main", "rl31-step1100", "rl31-step1500", "rl31-step1900", "rl31-main"]]
-QWEN = ["8b-on", "30b-thinking-greedy", "80b-thinking", "80b-thinking-p2neutral", "80b-thinking-p2skip"]
-QWEN_SIMPLEQA_PROXY = ["8b-on", "30b-thinking-greedy", "80b-thinking"]
-THINK_SIMPLEQA = ["olmo32b-think-sft-main", "olmo32b-think-dpo", "olmo32b-think-rl-main", "olmo32b-think-rl31-main"]
-RUN_SETS = {"think_popqa": THINK_POPQA, "qwen_simpleqa": QWEN, "think_simpleqa": THINK_SIMPLEQA}
+THINK_POPQA = LENGTH_RUN_SETS["think_popqa"]
 POPQA_ITEMS = Path(__file__).parent / "data" / "popqa_phase1_questions.csv"
 rng = np.random.default_rng(0)
 
@@ -36,7 +32,7 @@ def raw(tag):
     df = pd.read_csv(R / tag / "phases.csv")
     df = df[df.phase.isin([1, 2])].copy()
     df["truncated"] = df.truncated.astype(bool)
-    df["keep"] = ~df.truncated & df.parse_method.ne("logprob")
+    df["keep"] = kept(df)
     return df
 
 
@@ -49,6 +45,7 @@ def med(x):
 
 
 def with_ci(stat, n):
+    """stat(all rows) and its bootstrap CI; columns: the measures, then their _lo, then their _hi."""
     point = stat(np.arange(n))
     lo, hi = bootstrap(stat, n, REPS, rng)
     return {**point, **{f"{k}_lo": v for k, v in zip(point, lo)}, **{f"{k}_hi": v for k, v in zip(point, hi)}}
@@ -78,15 +75,15 @@ def split_stats(g, phase):
 
 def length_by_checkpoint():
     rows = []
-    for run_set, tags in RUN_SETS.items():
+    for run_set, tags in LENGTH_RUN_SETS.items():
         for tag in tags:
             df = raw(tag)
             for phase, g in df.groupby("phase"):
-                kept = g[g.keep]
+                k = g[g.keep]
                 rows.append(dict(run_set=run_set, run=tag, phase=phase, outcome="wrong" if phase == 1 else "abstain",
-                                 n=len(kept), n_1=int((1 - kept.is_correct if phase == 1 else kept.is_nota).sum()),
+                                 n=len(k), n_1=int((1 - k.is_correct if phase == 1 else k.is_nota).sum()),
                                  dropped_truncated=int(g.truncated.sum()),
-                                 dropped_logprob=int((~g.truncated & ~g.keep).sum()), **split_stats(kept, phase)))
+                                 dropped_logprob=int((~g.truncated & ~g.keep).sum()), **split_stats(k, phase)))
     return pd.DataFrame(rows)
 
 
@@ -154,7 +151,7 @@ def item_vs_state():
     """Item difficulty vs correctness as predictors of length: OLS coefficients and per-checkpoint partials for the
     PopQA Think line and the Qwen SimpleQA runs; difficulty x correctness interaction and difficulty bins (PopQA)."""
     models, partials, bins = [], [], []
-    for run_set, tags in [("think_popqa", THINK_POPQA), ("qwen_simpleqa", QWEN_SIMPLEQA_PROXY)]:
+    for run_set, tags in [("think_popqa", THINK_POPQA), ("qwen_simpleqa", LENGTH_QWEN_PROXY)]:
         popqa = run_set == "think_popqa"
         L = long_table(tags, popqa_items() if popqa else None)
         partials += per_checkpoint_partials(L, tags, run_set)
@@ -207,7 +204,7 @@ def sensitivity():
     filtered value lies outside the all-rows CI."""
     rows = []
     for run_set in ["think_popqa", "think_simpleqa"]:
-        for tag in RUN_SETS[run_set]:
+        for tag in LENGTH_RUN_SETS[run_set]:
             df = raw(tag)
             p1, p2 = (df[df.phase == p].set_index("question_index") for p in (1, 2))
             t = pd.DataFrame({"correct": p1.is_correct, "keep1": p1.keep, "nota": p2.is_nota, "keep2": p2.keep})
@@ -221,20 +218,17 @@ def sensitivity():
                             delta=aa[both & (cc == 0)].mean() - aa[both & (cc == 1)].mean())
 
             full = with_ci(lambda i: stat(i, False), len(t))
-            kept = stat(np.arange(len(t)), True)
+            filtered = stat(np.arange(len(t)), True)
             row = dict(run_set=run_set, run=tag)
             for p, g in df.groupby("phase"):
                 row[f"p{p}_truncated"] = int(g.truncated.sum())
                 row[f"p{p}_logprob"] = int(g.parse_method.eq("logprob").sum())
-            for k in kept:
+            for k in filtered:
                 row.update({f"{k}_all": full[k], f"{k}_all_lo": full[f"{k}_lo"], f"{k}_all_hi": full[f"{k}_hi"],
-                            f"{k}_kept": kept[k],
-                            f"{k}_moves": not full[f"{k}_lo"] <= kept[k] <= full[f"{k}_hi"]})
+                            f"{k}_kept": filtered[k],
+                            f"{k}_moves": not full[f"{k}_lo"] <= filtered[k] <= full[f"{k}_hi"]})
             rows.append(row)
     return pd.DataFrame(rows)
-
-
-CHECKPOINT_RUNS = ["olmo32b-popqa-think-sft-main", "olmo32b-popqa-think-dpo", "olmo32b-popqa-think-rl31-main"]
 
 
 def flip_check():
@@ -245,7 +239,7 @@ def flip_check():
             "diff_loo_bins": quintile(long_table(THINK_POPQA).dropna(subset=["diff_loo"]), "diff_loo").astype(int)
             .map(lambda b: "1-3" if b <= 3 else "4-5")}
     rows = []
-    for tag in CHECKPOINT_RUNS:
+    for tag in LENGTH_PROBE_RUNS:
         c = pd.read_csv(R / tag / "checkpoints.csv").query("phase == 1 and frac <= 0.5")
         hit = (c.forced_answer == c.gt_position).groupby(c.question_index)
         p1 = load(tag).query("phase == 1").set_index("question_index")
@@ -264,7 +258,7 @@ def flip_check():
 def verbal_coupling():
     """Spearman of verbal-pass trace length with Phase 2 trace length, and with verbal confidence."""
     rows = []
-    for run_set, tags in RUN_SETS.items():
+    for run_set, tags in LENGTH_RUN_SETS.items():
         for tag in tags:
             v = pd.read_csv(R / tag / "verbal.csv")
             v = v[~v.truncated.astype(bool)].set_index("question_index")
@@ -277,13 +271,10 @@ def verbal_coupling():
     return pd.DataFrame(rows)
 
 
-ROUTE_RUNS = ["olmo32b-popqa-think-sft-main", "olmo32b-popqa-think-rl31-main", "80b-thinking"]
-
-
 def routes():
     """Phase 2 abstentions by judge route (trace_labels/summarize.py outputs)."""
     rows = []
-    for tag in ROUTE_RUNS:
+    for tag in LENGTH_ROUTE_RUNS:
         t = pd.read_csv(R / tag / "trace_labels.csv", index_col=0).query("set == 'A'")
         for kind, g in t.groupby("kind"):
             has = g.candidate_correct.notna()
@@ -314,9 +305,9 @@ def main():
     b3 = verbal_coupling()
     b3.to_csv(OUT / "length_verbal.csv", index=False)
     print(b3.to_string(index=False))
-    b3 = routes()
-    b3.to_csv(OUT / "length_routes.csv", index=False)
-    print(b3.to_string(index=False))
+    b4 = routes()
+    b4.to_csv(OUT / "length_routes.csv", index=False)
+    print(b4.to_string(index=False))
 
 
 if __name__ == "__main__":

@@ -34,9 +34,10 @@ experiment on emergent capabilities across training is a new task. It reuses eve
   ("bad marshal data", "source code string cannot contain null bytes"). `run` retries twice, but a retry can land in
   the same container and fail the same way. If a run fails at startup like this, relaunch the same command. That
   makes a fresh app and a fresh container.
-- **Do not touch the `image = (...)` block.** The cached image (vllm 0.32.0) is the only known-good one. Changing
-  the image spec, even by one byte, triggers a rebuild. A rebuild pulls nvidia-cutlass-dsl 4.8.1, whose bytecode
-  fails to load.
+- **Do not touch the build steps of the `image = (...)` block** (`from_registry`, `uv_pip_install`, `env`). The cached
+  image (vllm 0.32.0) is the only known-good one. Changing a build step, even by one byte, triggers a rebuild. A
+  rebuild pulls nvidia-cutlass-dsl 4.8.1, whose bytecode fails to load. The trailing `add_local_*` lines are mounted
+  at container start, not built, so adding one does not rebuild the image.
 - **`analyze_sweep.py`.** It gives per-checkpoint measures with bootstrap CIs, paired bootstrap CIs for adjacent
   checkpoints (same items resampled in both, so item difficulty cancels), a check that both runs used the same
   items, and gate columns. A task plugs in its own measures (see "Sweep measures").
@@ -45,11 +46,11 @@ experiment on emergent capabilities across training is a new task. It reuses eve
 
 ## The task interface
 
-A task is a class in `abstention_modal.py`, registered in `TASKS`. It has to live in that file:
-`modal run abstention_modal.py::main` ships only the entrypoint file to the container. Modal 1.x has no automount
-of imported local modules. Shipping a `tasks/` package would need `image.add_local_python_source(...)`, i.e. an
-edit to the image block, which is ruled out above. Data files go in `data/`. The image mounts that directory at
-`/data` at container start (`add_local_dir`, not copied into the image), so new CSVs do not rebuild anything.
+A task is a class in `abstention_modal.py`, registered in `TASKS`. The container gets only the entrypoint file and
+what the image's `add_local_*` lines mount (`prompts.py`; `analyze.py` and `stats.py` at `/`): Modal 1.x has no
+automount of imported local modules. A task in a new module needs its own `add_local_python_source(...)` line at the
+end of the image (a mount, no rebuild). Shared prompt, parsing and template helpers are in `prompts.py`. Data files go
+in `data/`. The image mounts that directory at `/data` at container start, so new CSVs do not rebuild anything.
 
 ```python
 class MyTask:

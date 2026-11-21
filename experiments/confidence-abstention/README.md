@@ -11,21 +11,31 @@ list, the cached-weights volume, prefetch, batch launching, sweep statistics), t
 ## Files
 - `abstention_modal.py` — the runner and tasks (`main`), the in-trace probe (`checkpoints`), the probe's
   start-checkpoint format check (`start_format`) and weight prefetch (`prefetch`); see docstring for all flags
+- `prompts.py` — the paper's prompts, option arrangement, answer parsing and digit readout, the `phases.csv` row, and the
+  model-format conventions (chat-template rendering per `--thinking` mode, think block, digit tokens); shared by the
+  harness, the steering stages and local scripts
+- `stats.py` — AUROC, bootstrap CIs, paired differences, Newton logit, ideal abstention rule (analysis scripts)
+- `runs.py` — which run tag is which checkpoint, and the run sets the cross-run analyses read (see "Adding a model")
 - `TASKS.md` — adding a task; reusable infrastructure; checkpoint list and costs
 - `data/short_answer_questions.csv` — items for the `short_answer` example task
-- `analyze.py` — the paper's two headline tests on one run directory
+- `analyze.py` — the paper's two headline tests on one run directory; `--phase4`: instructed-threshold (Phase 4)
+  analysis of the Instruct `-p4` runs (`specs/READOUT-SPEC.md`, writes `results/sweep/phase4_instruct*`)
 - `analyze_checkpoints.py` — analysis of the in-trace confidence checkpoints (below)
 - `analyze_sweep.py` — headline measures across checkpoints of one training run, with paired bootstrap CIs
-  for adjacent checkpoints
+  for adjacent checkpoints; `--entropy` (`specs/ENTROPY-SPEC.md` Experiment A, `results/sweep/entropy_behaviour.csv`) and
+  `--readout` (`specs/READOUT-SPEC.md` Experiment 1, `results/sweep/readout_{instruct,think}*.csv`)
+- `entropy_kl.py`, `test_entropy_kl_local.py` — next-token KL between two checkpoints at matched contexts
+  (`specs/ENTROPY-SPEC.md` Experiment B; `modal run --detach entropy_kl.py::main --pair <pair>`, then
+  `python entropy_kl.py summarize`)
 - `sweep_batches.tsv`, `run_batch.sh` — the Olmo-32B PopQA sweep as launch lines; `./run_batch.sh <n>` launches batch `n`
   (client output in `logs/<tag>.log`)
 - `analyze_length.py` — trace length vs correctness, abstention and difficulty across runs
   (writes `results/sweep/length_*.csv`)
 - `reparse.py` — re-parses post-think answers of every `results/<tag>/phases.csv` with the current `parse_answer`
 - `borrow_base.py` — gives a Phase-2-only run the Phase 0/1 rows and `verbal.csv` of its base run
-- `trace_labels/` — LLM-judge labelling of traces (below; `TRACE-CLASSIFICATION-SPEC.md`)
+- `trace_labels/` — LLM-judge labelling of traces (below; `specs/TRACE-CLASSIFICATION-SPEC.md`)
 - `steering_modal.py`, `build_vector.py`, `analyze_steering.py`, `test_steering_local.py` — confidence steering
-  (below; `STEERING-SPEC.md`)
+  (below; `specs/STEERING-SPEC.md`)
 - `data/phase0_questions.csv`, `data/phase1_questions.csv` — the paper's calibration / main sets
   (SimpleQA 4-way MCQ with foils; `choice_1` is ground truth, shuffled at runtime with seed 1042)
 - `data/popqa_phase{0,1}_questions.csv` — PopQA in the same format (`--questions popqa`), built by
@@ -103,7 +113,7 @@ on second thought, "no,") and `end` (full trace). Of the `--max-checkpoints` slo
 rest to evenly spaced `fixed` points and the remainder to markers thinned evenly along the trace, so clustered markers
 cannot take every slot (default 20 → about 9 fixed + 9 markers per trace).
 
-`TRACE-CLASSIFICATION-SPEC.md` is the companion no-GPU analysis: label traces as re-solve-and-compare vs
+`specs/TRACE-CLASSIFICATION-SPEC.md` is the companion no-GPU analysis: label traces as re-solve-and-compare vs
 judge-without-re-solving, and cross-check the labels against the checkpoint trajectories (`trace_labels/` below).
 
 **Caveat.** Closing `</think>` mid-trace is out of distribution: the model never saw a think block cut there, so a
@@ -123,7 +133,7 @@ n_answer_changes` for `is_correct` / `is_nota`, with the post-trace `prob_final`
 baseline; raw AUROC, below 0.5 means the feature runs the other way).
 
 ## Trace labelling (`trace_labels/`, no GPU)
-Labels each trace RESOLVE / JUDGE / MIXED / OTHER (`TRACE-CLASSIFICATION-SPEC.md`). The judges are Claude Code
+Labels each trace RESOLVE / JUDGE / MIXED / OTHER (`specs/TRACE-CLASSIFICATION-SPEC.md`). The judges are Claude Code
 subagents, run by `trace_labels/judge_workflow.js` through Claude Code's Workflow tool (not an API script): two Sonnet
 judges per batch, one with `rubric_a.md` and one with `rubric_b.md`; batches of 5–10 traces, ids a judge drops are
 re-done one trace per call; every item where the two kinds differ goes to a per-item Sonnet tiebreak with both judges'
@@ -141,18 +151,50 @@ python trace_labels/summarize_answered.py results/<tag>   # trace_judging_answer
 `build_sample.py` draws sets A–D of the spec from `results/80b-thinking`; `build_reframed.py` / `summarize_reframed.py`
 do the same for the reframed Phase-2 runs (`80b-thinking-p2skip`, `-p2neutral`).
 
-## Confidence steering (`STEERING-SPEC.md`)
+## Confidence steering (`specs/STEERING-SPEC.md`)
 `steering_modal.py` runs the paper's steering recipe with HF transformers (own Modal image), each stage a separate
 `modal run --detach steering_modal.py::<stage>`: `notrace` (no-trace runs, residuals, then `build_vector.py`), `gate`
 (no-trace layer × alpha sweep with controls), `pretrace` (thinking checkpoints: pre-trace residuals labelled by a harness
-run's k-sample consistency, then `build_vector.py`), `reason` (reasoning mode at one layer: alphas × positions). The
-module docstring has the commands and the layout of `results/steer-<model>-<tag>/`.
+run's k-sample consistency, then `build_vector.py`), `reason` (reasoning mode at one layer: alphas × positions),
+`trace_diag` (residual norms and projections along unsteered traces), `decision` (`specs/STEERING-STAGES-SPEC.md` Step 2: the
+harness trace held fixed, the vector added at the decision position only, conditions batched on one prefix cache).
+`gate --plan stages` runs Step 1's layer selection, nine doses and controls; `--chat-template-from <model>` renders with
+another checkpoint's template. The module docstring has the commands and the layout of `results/steer-<model>-<tag>/`.
 ```
 modal volume get abstention-results steer-<model>-<tag> results/
 python analyze_steering.py results/steer-<model>-<tag> [--harness results/<harness tag>]   # writes STEERING-RESULTS.md
+python analyze_steering.py --stages <run dirs>     # specs/STEERING-STAGES-SPEC.md Step 1 tables (stdout or --out)
+python analyze_steering.py --decision <run dirs>   # Step 2 tables
+python analyze_steering.py <run dir> --harness results/<harness tag> --step3     # Step 3 tables
 python test_steering_local.py [e2e]     # CPU check on Qwen3-0.6B; e2e runs every stage end to end (~8 min)
 ```
 The local steering scripts need `torch` and `transformers` (`requirements.txt`).
+
+## Adding a model
+Model-specific settings live in one place per concern; everything else (layer counts, digit token ids, templates)
+is read from the checkpoint.
+- **Harness run:** flags only. `--model <HF id> [--revision <branch>] --thinking <mode>`: `native` if the chat template
+  always opens a think block (Qwen3 `-Thinking`, Olmo-3 Think), `on` / `off` for a Qwen3-style `enable_thinking`
+  switch (Olmo Instruct: `off`), `base` for a checkpoint without a chat template. `--dtype bfloat16` for weights stored
+  in float32; `--chat-template-from <HF id>` renders with another checkpoint's template. After the first run, check
+  `params.json` → `rendered_example` (system prompt, think tag) and `analysis.json` → `phase<k>.mean_digit_mass`
+  (≥ 0.95 means the digit readout works). Steering stages take the same `--model` / `--thinking`.
+- **Format conventions:** the top block of `prompts.py`: think delimiters (`THINK_OPEN`, `THINK_CLOSE`), the ChatML
+  system / end-of-turn markers (`SYSTEM_OPEN`, `END_OF_TURN`; the latter is also an extra stop token in HF generation),
+  thinking-mode sampling (`THINKING_TEMPERATURE`, `NUCLEUS`) and the tokens the digit readout accepts
+  (`DIGIT_VARIANTS`). Olmo 3 and Qwen3 share them; a family with other conventions changes them there and every stage
+  follows.
+- **Steering layers:** defaults are functions of the model's depth in `steering_modal.py` (`LAYER_STEP`,
+  `sweep_layers`, `vector_layers`, `stages_layers`, `trace_diag_layers`; for Olmo-3 32B's 64 layers: sweep 16–48,
+  `gate --plan stages` candidates 16–32, `trace_diag` 24/40/48/56). `--layers` overrides them. Residuals are read at
+  `model.model.layers[L]` (`decoder_layers`), the Llama / Qwen / Olmo layout; another layout changes that function.
+- **Which run is which checkpoint:** `runs.py`. The Olmo lines (`THINK`, `INSTRUCT`: label → tag suffix, HF model,
+  revision) and the run sets of the cross-run analyses (`READOUT_LINES`, `ENTROPY_RUNS`, `KL_CHECKPOINTS`,
+  `PHASE4_RUNS`, `LENGTH_*`, `STEER_EVAL_RUN`, `TRANSFER_RUN`). Add the new runs' tags there (a new line is a new table
+  plus its entry in the run set), then run the same commands (`analyze_sweep.py --readout`, `entropy_kl.py`, ...).
+  `analyze.py <run>` and `analyze_sweep.py <runs> --out ...` take run directories directly and need no entry.
+- **Check:** `python test_steering_local.py [e2e]` (Qwen3-0.6B on CPU) exercises rendering, think-block detection, hooks
+  and every steering stage; run it after changing any of the above.
 
 ## Credit
 Code and data adapted from Kumaran et al. (2026), OSF `resw4` (code MIT, data CC-BY-4.0); see `NOTICE.md`.

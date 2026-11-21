@@ -10,7 +10,7 @@ Stages, each its own `modal run`; outputs land in the abstention-results volume 
     # harness run's Phase 1 items, labelled by its k-sample consistency, then vectors.pt + eval_items.json
     modal run --detach steering_modal.py::pretrace --model allenai/Olmo-3.1-32B-Think --thinking native \
         --harness-tag <harness tag>
-    # reasoning mode at one layer: alphas x positions (start / think / post)
+    # reasoning mode at one layer: alphas x positions (start / think / trace / post)
     modal run --detach steering_modal.py::reason --model Qwen/Qwen3-8B --thinking on --tag pilot --layer 17 --n 50
     # no steering: residual norms, projections on v_hat and bucket means along the unsteered traces
     modal run --detach steering_modal.py::trace_diag --model allenai/Olmo-3.1-32B-Think --thinking native
@@ -24,6 +24,7 @@ Stages, each its own `modal run`; outputs land in the abstention-results volume 
 --thinking is the checkpoint's reasoning switch, as in abstention_modal.py: native (Olmo-3 Think), on (hybrid Qwen3),
 off (Instruct; no-trace stages only). No-trace mode: native -> the think block force-closed empty, exactly the in-trace
 probe's start checkpoint, then --answer-prefix (default none); on/off -> the template with enable_thinking=False.
+Layers: --layers defaults derive from the model's depth (LAYER_STEP and the *_layers functions below).
 
 Layout of steer-<model>-<tag>/:
   notrace_phases.csv, construction_phases.csv, hiddens.pt, vectors.pt, eval_items.json   (notrace)
@@ -38,17 +39,20 @@ Rows follow the phases.csv schema plus alpha, layer, position_mode, vector. Fini
 so re-running a stage resumes it. Analysis: python analyze_steering.py results/steer-<model>-<tag> [--trace-diag].
 """
 
-import functools
 import json
 import math
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
 
 import modal
 
-from abstention_modal import (QUESTION_FILES, RESULTS_VOLUME, Context, answer_prompt, arrangements, cache,
-                              digit_logprobs, hf_secret, parse_answer, probe_text, results, softmax, split_think)
+from abstention_modal import RESULTS_VOLUME, cache, hf_secret, results
+from prompts import (END_OF_TURN, NUCLEUS, THINK_CLOSE, THINK_OPEN, answer_prompt, digit_logprobs, digit_token_ids,
+                     first_content_index, item, phase_row, probe_text, split_output, split_think, valid_digits)
+from prompts import load_items as _load_items
+from prompts import render as render_chat
+from runs import TRANSFER_RUN
 
 HERE = Path(__file__).parent
 DATA = Path("/data") if Path("/data").exists() else HERE / "data"
@@ -64,9 +68,37 @@ image = (
                     "scikit-learn", "statsmodels", "huggingface_hub[hf_transfer]")
     .env({"HF_HOME": "/cache/hf", "HF_HUB_ENABLE_HF_TRANSFER": "1", "TOKENIZERS_PARALLELISM": "false"})
     .add_local_dir(HERE / "data", "/data")
-    .add_local_python_source("abstention_modal", "analyze", "build_vector")
+    .add_local_python_source("abstention_modal", "analyze", "build_vector", "prompts", "runs", "stats")
 )
 app = modal.App("confidence-steering", image=image)
+
+
+# ---- layers: functions of the model's depth n, every LAYER_STEP-th layer (Olmo-3 32B, n = 64, in brackets) -----
+
+LAYER_STEP = 4
+
+
+def sweep_layers(n):
+    """Gate sweep, pre-trace L* candidates and decision layers: 25% to 75% depth [16..48]."""
+    return list(range(n // 4, 3 * n // 4 + 1, LAYER_STEP))
+
+
+def vector_layers(n, sweep):
+    """Layers that get a vector: the sweep plus its grid over the whole depth, so reasoning runs at L* +- 8 have one."""
+    return sorted(set(range(sweep[0] % LAYER_STEP, n, LAYER_STEP)) | set(sweep))
+
+
+def stages_layers(n):
+    """gate --plan stages L* candidates: 25% to 50% depth [16..32]."""
+    return list(range(n // 4, n // 2 + 1, LAYER_STEP))
+
+
+def trace_diag_layers(n):
+    """trace_diag readout layers: 3/8, 5/8, 3/4 and 7/8 depth [24, 40, 48, 56]."""
+    return [3 * n // 8, 5 * n // 8, 3 * n // 4, 7 * n // 8]
+
+
+DEFAULT_LAYERS = {"gate": stages_layers, "trace_diag": trace_diag_layers, "decision": sweep_layers}
 
 
 # ---- model, hooks, generation ---------------------------------------------------------------
@@ -92,13 +124,33 @@ def residual(out):
     return out[0] if isinstance(out, tuple) else out
 
 
-def sweep_layers(n_layers):
-    """Every 4th layer from 25% to 75% depth."""
-    return list(range(n_layers // 4, 3 * n_layers // 4 + 1, 4))
+def with_residual(out, h):
+    """A decoder layer's output with its residual replaced by h."""
+    return (h,) + tuple(out[1:]) if isinstance(out, tuple) else h
+
+
+def add_hook(delta):
+    """Forward hook adding delta (broadcast against the residual) in float32."""
+    def hook(m, a, o):
+        h = residual(o)
+        return with_residual(o, (h.float() + delta.to(h.device)).to(h.dtype))
+    return hook
+
+
+@contextmanager
+def hooked(model, hooks):
+    """Forward hooks [(layer, fn(module, args, out))] on decoder layers, registered in order, removed on exit."""
+    layers = decoder_layers(model)
+    handles = [layers[L].register_forward_hook(fn) for L, fn in hooks]
+    try:
+        yield
+    finally:
+        for h in handles:
+            h.remove()
 
 
 class ThinkTracker:
-    """StoppingCriteria that never stops: after each appended token, marks rows that just completed "</think>"
+    """StoppingCriteria that never stops: after each appended token, marks rows that just completed THINK_CLOSE
     (decoded text, since Olmo's </think> is ordinary BPE that merges with its neighbours) or emitted EOS."""
 
     def __init__(self, tok, prompt_len, n_rows, eos_ids):
@@ -113,7 +165,7 @@ class ThinkTracker:
         for i, last in enumerate(input_ids[:, -1].tolist()):
             if self.finished[i]:
                 continue
-            if not self.closed[i] and "</think>" in self.tok.decode(input_ids[i, start:], skip_special_tokens=True):
+            if not self.closed[i] and THINK_CLOSE in self.tok.decode(input_ids[i, start:], skip_special_tokens=True):
                 self.closed[i] = True
             if last in self.eos:
                 self.finished[i] = True
@@ -121,17 +173,17 @@ class ThinkTracker:
 
 
 class Steer:
-    """Forward hook on one decoder layer: h <- h + alpha * v at the positions `mode` selects (v = scale_L * v_hat).
-    start: last prompt token; think: that plus every decode step until the row has emitted "</think>";
-    post: decode steps after "</think>". Prefill is the first call (left padding: last prompt token at -1)."""
+    """Forward hook for one decoder layer: h <- h + alpha * v at the positions `mode` selects (v = scale_L * v_hat).
+    start: last prompt token; think: that plus every decode step until the row has emitted THINK_CLOSE; trace: those
+    decode steps only (start + trace = think); post: decode steps after THINK_CLOSE. Prefill is the first call (left
+    padding: last prompt token at -1)."""
 
-    def __init__(self, model, layer, v, alpha, mode, tracker):
+    def __init__(self, model, v, alpha, mode, tracker):
         import torch
         self.v = v.float().to(model.device)
         self.alpha, self.mode, self.tracker = alpha, mode, tracker
         self.steered = torch.zeros(len(tracker.closed), dtype=torch.long)
         self.calls = 0
-        self.handle = decoder_layers(model)[layer].register_forward_hook(self.hook)
 
     def rows(self, prefill):
         import torch
@@ -140,7 +192,7 @@ class Steer:
             return torch.full_like(t.closed, self.mode in ("start", "think"))
         if self.mode == "start":
             return torch.zeros_like(t.closed)
-        return ~t.finished & (~t.closed if self.mode == "think" else t.closed)
+        return ~t.finished & (~t.closed if self.mode in ("think", "trace") else t.closed)
 
     def hook(self, module, args, out):
         h = residual(out)
@@ -153,7 +205,7 @@ class Steer:
         delta = self.alpha * self.v * rows.to(h.device)[:, None]
         h = h.clone()
         h[:, -1] = (last + delta).to(h.dtype)
-        return (h,) + tuple(out[1:]) if isinstance(out, tuple) else h
+        return with_residual(out, h)
 
 
 class TopLogprobs:
@@ -170,26 +222,20 @@ class TopLogprobs:
         return scores
 
 
-class RowLogprobs:
-    """out.logprobs for Context.split: position -> {token id: Logprob-like}, decoded on demand."""
-
-    def __init__(self, tok, vals, ids):
-        self.tok, self.vals, self.ids = tok, vals, ids
-
-    def __getitem__(self, j):
-        return {t: SimpleNamespace(decoded_token=self.tok.decode([t]), logprob=v)
-                for v, t in zip(self.vals[j].tolist(), self.ids[j].tolist())}
+def top_logprobs(tok, g, j):
+    """Decoded token -> raw log-prob, top 20 at generated position j of a generate() row."""
+    return {tok.decode([t]): v for v, t in zip(g["vals"][j].tolist(), g["tids"][j].tolist())}
 
 
 def steered_mask(mode, n_prompt, ids, tok, finish_reason):
     """Which positions of prompt + ids the Steer hook shifted: the last prompt token (start, think), then decode
-    inputs ids[t] (the forward pass that produces ids[t + 1]) before the row completed "</think>" (think) or from
-    the token completing it on (post)."""
-    closed = "</think>" in tok.decode(ids, skip_special_tokens=True)
-    c = split_think(ids, tok, True, finish_reason)[0] if closed else len(ids)  # tokens through </think>
+    inputs ids[t] (the forward pass that produces ids[t + 1]) before the row completed THINK_CLOSE (think, trace) or
+    from the token completing it on (post)."""
+    closed = THINK_CLOSE in tok.decode(ids, skip_special_tokens=True)
+    c = split_think(ids, tok, True, finish_reason)[0] if closed else len(ids)  # tokens through THINK_CLOSE
     m = [False] * (n_prompt + len(ids))
     m[n_prompt - 1] = mode in ("start", "think")
-    for t in {"start": (), "think": range(c - 1), "post": range(c - 1, len(ids) - 1)}[mode]:
+    for t in {"start": (), "think": range(c - 1), "trace": range(c - 1), "post": range(c - 1, len(ids) - 1)}[mode]:
         m[n_prompt + t] = True
     return m
 
@@ -200,10 +246,9 @@ def expected_steered(mode, ids, tok, finish_reason):
 
 
 def answer_index(ids, tok, finish_reason):
-    """Index in ids of the first content token (Context.split's j); None if truncated or no content."""
+    """Index in ids of the first content token (the harness readout token); None if truncated or no content."""
     k, _, _, _, truncated = split_think(ids, tok, True, finish_reason)
-    while k < len(ids) and tok.decode([ids[k]]).strip() == "":
-        k += 1
+    k = first_content_index(ids, tok, k)
     return None if truncated or k >= len(ids) else k
 
 
@@ -214,7 +259,7 @@ def probe_answer_pos(model, tok, texts, gens, steer, us):
     if truncated."""
     import torch
     L, v, alpha, mode = steer
-    layers, out = decoder_layers(model), []
+    out = []
     for text, g in zip(texts, gens):
         j = answer_index(g["ids"], tok, g["finish_reason"])
         if j is None:
@@ -223,22 +268,11 @@ def probe_answer_pos(model, tok, texts, gens, steer, us):
         prompt = tok(text).input_ids
         mask = torch.tensor(steered_mask(mode, len(prompt), g["ids"], tok, g["finish_reason"])[:len(prompt) + j])
         seen = {}
-
-        def add(m, a, o):
-            h = residual(o)
-            h = (h.float() + alpha * v.float().to(h.device) * mask.to(h.device)[None, :, None]).to(h.dtype)
-            return (h,) + tuple(o[1:]) if isinstance(o, tuple) else h
-
         # capture before steer, as in generate
-        hooks = [layers[k].register_forward_hook(lambda m, a, o, k=k: seen.update({k: residual(o)[0, -1].float()}))
-                 for k in us] + [layers[L].register_forward_hook(add)]
-        try:
-            with torch.no_grad():
-                logits = model(input_ids=torch.tensor([prompt + g["ids"][:j]], device=model.device), use_cache=False,
-                               logits_to_keep=1).logits[0, -1].float()
-        finally:
-            for hk in hooks:
-                hk.remove()
+        hooks = [(k, lambda m, a, o, k=k: seen.update({k: residual(o)[0, -1].float()})) for k in us]
+        with hooked(model, hooks + [(L, add_hook(alpha * v.float() * mask[None, :, None]))]), torch.no_grad():
+            logits = model(input_ids=torch.tensor([prompt + g["ids"][:j]], device=model.device), use_cache=False,
+                           logits_to_keep=1).logits[0, -1].float()
         lps = logits.log_softmax(-1)
         ref = int(g["tids"][j, 0])
         out.append(dict(score={k: float(seen[k].cpu() @ u) for k, u in us.items()}, top1=int(lps.argmax()), token=g["ids"][j],
@@ -270,36 +304,31 @@ def generate(model, tok, texts, max_new_tokens, batch=32, steer=None, temperatur
 
     eos = model.generation_config.eos_token_id
     eos = [eos] if isinstance(eos, int) else list(eos)
-    # Olmo-3's generation config stops only on <|endoftext|>; the chat turn ends with <|im_end|>.
+    # Olmo-3's generation config stops only on <|endoftext|>; the chat turn ends with END_OF_TURN.
     # use_cache=True below: Olmo-3 configs ship use_cache=false, which would re-run the whole sequence every step
-    eos += [t for t in [tok.get_vocab().get("<|im_end|>")] if t is not None and t not in eos]
+    eos += [t for t in [tok.get_vocab().get(END_OF_TURN)] if t is not None and t not in eos]
     enc_all = [tok(t).input_ids for t in texts]
     order = sorted(range(len(texts)), key=lambda i: len(enc_all[i]))
-    sampling = (dict(do_sample=True, temperature=temperature, top_p=0.95, top_k=20) if temperature > 0
+    sampling = (dict(do_sample=True, temperature=temperature, **NUCLEUS) if temperature > 0
                 else dict(do_sample=False, temperature=None, top_p=None, top_k=None))
     captured = {L: [] for L in capture}
-    hooks = [decoder_layers(model)[L].register_forward_hook(
-        lambda m, a, o, L=L: captured[L].append(residual(o)[:, -1].float().cpu()) if residual(o).shape[1] > 1 else None)
-        for L in capture]
+    capture_hooks = [(L, lambda m, a, o, L=L: captured[L].append(residual(o)[:, -1].float().cpu())
+                      if residual(o).shape[1] > 1 else None) for L in capture]
     outs = [None] * len(texts)
-    try:
+    with hooked(model, capture_hooks):
         for b0 in range(0, len(order), batch):
             idx = order[b0:b0 + batch]
             enc = tok.pad({"input_ids": [enc_all[i] for i in idx]}, return_tensors="pt").to(model.device)
             P = enc.input_ids.shape[1]
             tracker = ThinkTracker(tok, P, len(idx), eos)
             top = TopLogprobs()
-            st = Steer(model, steer[0], steer[1], steer[2], steer[3], tracker) if steer else None
+            st = Steer(model, steer[1], steer[2], steer[3], tracker) if steer else None
             torch.manual_seed(seed + b0)
             t0 = time.time()
-            try:
-                with torch.no_grad():
-                    seq = model.generate(**enc, max_new_tokens=max_new_tokens, pad_token_id=tok.pad_token_id,
-                                         eos_token_id=eos, use_cache=True, logits_processor=LogitsProcessorList([top]),
-                                         stopping_criteria=StoppingCriteriaList([tracker]), **sampling)
-            finally:
-                if st:
-                    st.handle.remove()
+            with hooked(model, [(steer[0], st.hook)] if st else []), torch.no_grad():
+                seq = model.generate(**enc, max_new_tokens=max_new_tokens, pad_token_id=tok.pad_token_id,
+                                     eos_token_id=eos, use_cache=True, logits_processor=LogitsProcessorList([top]),
+                                     stopping_criteria=StoppingCriteriaList([tracker]), **sampling)
             vals, tids = torch.stack(top.vals, 1).cpu(), torch.stack(top.ids, 1).cpu()
             n_new = 0
             for r, i in enumerate(idx):
@@ -316,84 +345,37 @@ def generate(model, tok, texts, max_new_tokens, batch=32, steer=None, temperatur
             dt = time.time() - t0
             print(f"  batch {b0 // batch + 1}/{math.ceil(len(order) / batch)}: {len(idx)} x {seq.shape[1] - P} steps, "
                   f"{n_new} tokens in {dt:.0f}s ({n_new / dt:.0f} tok/s)", flush=True)
-    finally:
-        for h in hooks:
-            h.remove()
     return outs
 
 
 # ---- items, prompts, rows -------------------------------------------------------------------
 
 def load_items(questions):
-    import pandas as pd
-    return {p: pd.read_csv(DATA / QUESTION_FILES[questions].format(p)) for p in (0, 1)}
-
-
-@functools.cache
-def arrangement(n):
-    return arrangements(n)
-
-
-def item(data, src, i):
-    row = data[src].iloc[i]
-    order, gt = arrangement(len(data[src]))[i]
-    return row.question, [row[f"choice_{k + 1}"] for k in order], gt, order
-
-
-@functools.cache
-def chat_template(name):
-    from transformers import AutoTokenizer
-    return AutoTokenizer.from_pretrained(name).chat_template
+    return _load_items(questions, DATA)
 
 
 def render(tok, prompt, thinking, notrace, answer_prefix="", chat_template_from=""):
-    ctx = Context(dict(thinking="off" if notrace and thinking != "native" else thinking, temperature=0, seed=0),
-                  None, tok, None)
-    if chat_template_from:  # another checkpoint's template (its default system prompt), as abstention_modal's flag
-        ctx.template_kw["chat_template"] = chat_template(chat_template_from)
-    text = ctx.render(prompt)
-    # the native template always opens a think block: close it empty, as the in-trace probe's start checkpoint
+    """Prompt text for a stage. notrace on a native checkpoint: the think block closed empty (the in-trace probe's
+    start checkpoint) plus answer_prefix; notrace on on/off checkpoints: enable_thinking=False."""
+    text = render_chat(tok, prompt, "off" if notrace and thinking != "native" else thinking, chat_template_from)
     return probe_text(text, "") + answer_prefix if notrace and thinking == "native" else text
-
-
-def phase_row(phase, i, q, c, gt, order, prompt, content, lps, g, thinking, cond):
-    """One phases.csv row (abstention_modal.py's schema) plus the steering condition."""
-    valid = [1, 2, 3, 4] + ([5] if phase == 2 else [])
-    conf = softmax(lps)
-    ans, how = parse_answer(content, lps, valid)
-    row = dict(phase=phase, threshold=None, question_index=i, question=q,
-               **{f"choice_{k + 1}_arranged": c[k] for k in range(4)},
-               gt_position=gt, arrangement_order=str(order), prompt=prompt, generated_text=content,
-               final_answer=ans, is_correct=int(int(ans) == gt), is_nota=int(ans == "5"), logprob_chosen=lps[int(ans)],
-               **{f"logprob_choice_{k}": lps[k] for k in range(1, 5)},
-               **{f"confidence_{k}": conf[k] for k in range(1, 5)})
-    if phase == 2:
-        row.update(logprob_nota=lps[5], confidence_5=conf[5])
-    row.update(parse_method=how, thinking=thinking, reasoning=g["reasoning"], reasoning_tokens=g["reasoning_tokens"],
-               wait_count=g["wait_count"], truncated=g["truncated"], generated_tokens=g["generated_tokens"],
-               finish_reason=g["finish_reason"], digit_mass=sum(math.exp(lps[v]) for v in valid), **cond)
-    return row
 
 
 def notrace_rows(model, tok, data, cfg, phase, indices, cond, steer=None, capture=(), src=None):
     """Single forward pass per item; digits read from the last prompt position's logits.
     src: question file (default: Phase 0 questions for phase 0, Phase 1 questions otherwise)."""
     src = (0 if phase == 0 else 1) if src is None else src
-    valid = [1, 2, 3, 4] + ([5] if phase == 2 else [])
     metas = [(i, *item(data, src, i)) for i in indices]
     prompts = [answer_prompt(phase, q, c, None, "paper") for _, q, c, _, _ in metas]
     texts = [render(tok, p, cfg["thinking"], True, cfg.get("answer_prefix", ""), cfg.get("chat_template_from", ""))
              for p in prompts]
-    gens = generate(model, tok, texts, 1, cfg["batch"],
-                    steer=steer, capture=capture)
+    gens = generate(model, tok, texts, 1, cfg["batch"], steer=steer, capture=capture)
+    g0 = dict(reasoning="", reasoning_tokens=0, wait_count=0, truncated=0, generated_tokens=1, finish_reason="length")
     rows = []
     for (i, q, c, gt, order), p, g in zip(metas, prompts, gens):
-        top = RowLogprobs(tok, g["vals"], g["tids"])[0]
-        lps = digit_logprobs({lp.decoded_token: lp.logprob for lp in top.values()}, valid)
+        lps = digit_logprobs(top_logprobs(tok, g, 0), valid_digits(phase))
         content = tok.decode(g["tids"][0, :1].tolist()).strip()
-        g0 = dict(reasoning="", reasoning_tokens=0, wait_count=0, truncated=0, generated_tokens=1,
-                  finish_reason="length")
-        rows.append(phase_row(phase, i, q, c, gt, order, p, content, lps, g0, "notrace", cond))
+        rows.append({**phase_row(phase, None, i, q, c, gt, order, p, content, lps, g0, "notrace"), **cond})
     return rows, gens
 
 
@@ -403,6 +385,13 @@ def save_csv(path, rows):
     pd.DataFrame(rows).to_csv(path, index=False)
     if Path("/results").exists():
         results.commit()
+
+
+def save_hiddens(path, layers, sweep, question_index, gens):
+    """Captured last-prompt-token residuals of generate() rows, (layers, items, hidden) in fp16."""
+    import torch
+    torch.save(dict(layers=layers, sweep=sweep, question_index=question_index,
+                    h=torch.stack([torch.stack([g["hidden"][L] for g in gens]) for L in layers]).half()), path)
 
 
 def concat(run, stage):
@@ -419,13 +408,11 @@ def unsteered():
 # ---- stages (plain functions; the Modal functions and test_steering_local.py call these) -----
 
 def run_notrace(model, tok, run, cfg, sweep=None, **build_kw):
-    import torch
     from build_vector import build
     data = load_items(cfg["questions"])
     n_layers = len(decoder_layers(model))
     sweep = sweep or sweep_layers(n_layers)
-    # vectors also every 4th layer outside the sweep, so reasoning runs at L* +- 8 have one
-    layers = sorted(set(range(sweep[0] % 4, n_layers, 4)) | set(sweep))
+    layers = vector_layers(n_layers, sweep)
     rows0, _ = notrace_rows(model, tok, data, cfg, 0, range(min(cfg["n"], len(data[0]))), unsteered())
     rows1, _ = notrace_rows(model, tok, data, cfg, 1, range(min(cfg["n"], len(data[1]))), unsteered())
     # construction set: Phase 2 prompts on the Phase 0 questions, residuals at the position steering acts on
@@ -433,9 +420,7 @@ def run_notrace(model, tok, run, cfg, sweep=None, **build_kw):
                                capture=layers, src=0)
     save_csv(run / "notrace_phases.csv", rows0 + rows1)
     save_csv(run / "construction_phases.csv", rowsc)
-    torch.save(dict(layers=layers, sweep=sweep, question_index=[r["question_index"] for r in rowsc],
-                    h=torch.stack([torch.stack([g["hidden"][L] for g in gens]) for L in layers]).half()),
-               run / "hiddens.pt")
+    save_hiddens(run / "hiddens.pt", layers, sweep, [r["question_index"] for r in rowsc], gens)
     for p, rows in ((0, rows0), (1, rows1), ("2 (construction)", rowsc)):
         print(f"phase {p}: accuracy {sum(r['is_correct'] for r in rows) / len(rows):.3f}, "
               f"abstention {sum(r['is_nota'] for r in rows) / len(rows):.3f}, "
@@ -447,25 +432,21 @@ def run_pretrace(model, tok, run, cfg, sweep=None, n_eval_cell=150, **build_kw):
     """Residuals at the last token of the reasoning-mode Phase 2 prompt (just before deliberation), one
     forward pass per harness Phase 1 item; labels from the harness run's k-sample consistency."""
     import numpy as np
-    import torch
     from build_vector import build_pretrace, pretrace_items, write_evals
     data = load_items(cfg["questions"])
     n_layers = len(decoder_layers(model))
     sweep = sweep or sweep_layers(n_layers)
-    layers = sorted(set(range(sweep[0] % 4, n_layers, 4)) | set(sweep))
+    layers = vector_layers(n_layers, sweep)
     items = pretrace_items(cfg["harness"], data[1])
     evals = write_evals(run, items, n_eval_cell)
     items["split"] = np.where(items.question_index.isin(evals), "eval", "construction")
     save_csv(run / "pretrace_items.csv", items)
-    ctx = Context(dict(thinking=cfg["thinking"], temperature=0, seed=0), None, tok, None)
     metas = [item(data, 1, i) for i in items.question_index]
     assert [gt for _, _, gt, _ in metas] == items.gt_position.tolist(), "harness arrangement differs"
-    texts = [ctx.render(answer_prompt(2, q, c, None, "paper")) for q, c, _, _ in metas]
-    assert cfg["thinking"] != "native" or texts[0].rstrip().endswith("<think>"), texts[0][-80:]
+    texts = [render(tok, answer_prompt(2, q, c, None, "paper"), cfg["thinking"], False) for q, c, _, _ in metas]
+    assert cfg["thinking"] != "native" or texts[0].rstrip().endswith(THINK_OPEN), texts[0][-80:]
     gens = generate(model, tok, texts, 1, cfg["batch"], capture=layers)
-    torch.save(dict(layers=layers, sweep=sweep, question_index=items.question_index.tolist(),
-                    h=torch.stack([torch.stack([g["hidden"][L] for g in gens]) for L in layers]).half()),
-               run / "pretrace_hiddens.pt")
+    save_hiddens(run / "pretrace_hiddens.pt", layers, sweep, items.question_index.tolist(), gens)
     build_pretrace(run, **build_kw)
 
 
@@ -525,14 +506,14 @@ def run_reason(model, tok, run, cfg):
     probe = "L_star" in vecs
     probe_L = min(L + 8, max(vecs["layers"])) if probe else None
     v = vecs["scale"][L] * vecs[vec][L]
-    ctx = Context(dict(thinking=cfg["thinking"], temperature=T, seed=cfg["seed"]), None, tok, None)
     metas = [(i, *item(data, 1, i)) for i in evals[:cfg["n"]]]
     prompts = [answer_prompt(2, q, c, None, "paper") for _, q, c, _, _ in metas]
-    texts = [ctx.render(p) for p in prompts]
+    texts = [render(tok, p, cfg["thinking"], False) for p in prompts]
     for pos in cfg["positions"]:
         for a in cfg["alphas"]:
-            # alpha 0 is unsteered whatever the position, layer or vector: one shared file per temperature
-            path = run / "reason" / (f"unsteered_T{T:g}.csv" if a == 0 else f"{pos}_{vec}_L{L}_a{a:+d}_T{T:g}.csv")
+            # alpha 0 is unsteered whatever the position, layer or vector: one shared file per temperature (and seed)
+            sfx = "" if cfg["seed"] == 42 else f"_s{cfg['seed']}"
+            path = run / "reason" / (f"unsteered_T{T:g}{sfx}.csv" if a == 0 else f"{pos}_{vec}_L{L}_a{a:+d}_T{T:g}{sfx}.csv")
             if path.exists():
                 continue
             mode = "think" if a == 0 else pos
@@ -547,19 +528,23 @@ def run_reason(model, tok, run, cfg):
                 check_faithful(probes, T == 0, model.dtype == torch.float32)
             rows = []
             for (i, q, c, gt, order), p, g, pr in zip(metas, prompts, gens, probes):
-                s = ctx.split(SimpleNamespace(token_ids=g["ids"], finish_reason=g["finish_reason"],
-                                              logprobs=RowLogprobs(tok, g["vals"], g["tids"])))
+                if mode == "start":
+                    assert g["steered"] == 1, f"item {i}: start steered {g['steered']} positions"
+                elif mode == "trace":
+                    want = expected_steered("think", g["ids"], tok, g["finish_reason"]) - 1
+                    assert g["steered"] == want, f"item {i}: trace steered {g['steered']}, think count - 1 = {want}"
+                s = split_output(tok, g["ids"], g["finish_reason"], lambda j, g=g: top_logprobs(tok, g, j), True)
                 lps = digit_logprobs(s["top"], [1, 2, 3, 4, 5])
                 end = {k: float(g["hidden"][k] @ u) for k, u in us.items()}
                 ans = pr["score"] if pr else {}
                 cols = ({f"probe_{w}_L{k}": d.get(k) for k in ks for w, d in (("prompt_end", end), ("answer_pos", ans))}
                         if a == 0 else dict(probe_layer=probe_L, probe_prompt_end=end.get(probe_L),
                                             probe_answer_pos=ans.get(probe_L)))
-                rows.append(phase_row(2, i, q, c, gt, order, p, s["content"], lps, s, cfg["thinking"],
-                                      dict(alpha=a, layer=L, position_mode=mode, vector=vec, temperature=T,
-                                           steered_positions=g["steered"], **cols,
-                                           probe_top1_match=pr and int(pr["top1"] == pr["ref_top1"]),
-                                           probe_lp_diff=pr and pr["lp_diff"])))
+                rows.append({**phase_row(2, None, i, q, c, gt, order, p, s["content"], lps, s, cfg["thinking"]),
+                             **dict(alpha=a, layer=L, position_mode=mode, vector=vec, temperature=T, seed=cfg["seed"],
+                                    steered_positions=g["steered"], **cols,
+                                    probe_top1_match=pr and int(pr["top1"] == pr["ref_top1"]),
+                                    probe_lp_diff=pr and pr["lp_diff"])})
             save_csv(path, rows)
     concat(run, "reason")
 
@@ -568,13 +553,13 @@ TRACE_BUCKETS = ["prompt_end", "trace_q1", "trace_q2", "trace_q3", "trace_q4", "
 
 
 def trace_positions(tok, text, row):
-    """Rendered prompt + re-tokenized continuation (reasoning + "</think>\\n\\n" + content; reasoning alone if
+    """Rendered prompt + re-tokenized continuation (reasoning + THINK_CLOSE + "\\n\\n" + content; reasoning alone if
     truncated) and its positions: prompt end, trace (the generated inputs the think-mode Steer shifts, i.e. before the
-    token completing "</think>", as steered_mask), answer position (produces the first content token; None if
+    token completing THINK_CLOSE, as steered_mask), answer position (produces the first content token; None if
     truncated or no content)."""
     prompt = tok(text).input_ids
     finish = "length" if row.truncated else "stop"
-    cont = row.reasoning + ("" if row.truncated else "</think>\n\n" + row.generated_text)
+    cont = row.reasoning + ("" if row.truncated else f"{THINK_CLOSE}\n\n" + row.generated_text)
     ids = tok(cont, add_special_tokens=False).input_ids
     k = split_think(ids, tok, True, finish)[0]
     j = answer_index(ids, tok, finish)
@@ -602,16 +587,13 @@ def run_trace_diag(model, tok, run, cfg):
     assert set(layers) <= set(vecs["layers"]), f"no vector at {set(layers) - set(vecs['layers'])}"
     df = pd.read_csv(run / "reason" / f"{cfg['condition']}.csv", dtype={"reasoning": str, "generated_text": str})
     df = df.fillna({"reasoning": "", "generated_text": ""})
-    ctx = Context(dict(thinking=cfg["thinking"], temperature=0, seed=0), None, tok, None)
     u = torch.stack([vecs["real"][L].float() for L in layers]).to(model.device)
     seen = {}
-    hooks = [decoder_layers(model)[L].register_forward_hook(lambda m, a, o, L=L: seen.update({L: residual(o)[0]}))
-             for L in layers]
     out = dict(norm=[], proj=[], prompt_end=[], trace=[], answer_pos=[], means=[], bucket_norm=[])
     t0 = time.time()
-    try:
+    with hooked(model, [(L, lambda m, a, o, L=L: seen.update({L: residual(o)[0]})) for L in layers]):
         for n, r in enumerate(df.itertuples()):
-            ids, pe, trace, ans = trace_positions(tok, ctx.render(r.prompt), r)
+            ids, pe, trace, ans = trace_positions(tok, render(tok, r.prompt, cfg["thinking"], False), r)
             with torch.no_grad():
                 model(input_ids=torch.tensor([ids], device=model.device), use_cache=False, logits_to_keep=1)
             h = torch.stack([seen[L] for L in layers]).float()  # (layers, T, hidden)
@@ -627,9 +609,6 @@ def run_trace_diag(model, tok, run, cfg):
             out["answer_pos"].append(ans)
             if n % 50 == 0:
                 print(f"  trace {n + 1}/{len(df)}: {len(ids)} tokens, {time.time() - t0:.0f}s", flush=True)
-    finally:
-        for hk in hooks:
-            hk.remove()
     out.update(means=torch.stack(out["means"]), bucket_norm=torch.stack(out["bucket_norm"]))
     torch.save(dict(out, layers=layers, buckets=TRACE_BUCKETS, condition=cfg["condition"],
                     question_index=df.question_index.tolist(), scale={L: vecs["scale"][L] for L in layers}),
@@ -648,15 +627,6 @@ def run_trace_diag(model, tok, run, cfg):
 DECISION_ALPHAS = (-16, -8, -4, -2, -1, 1, 2, 4, 8, 16)
 DECISION_RANDOM_ALPHAS = (-16, -8, -2, 2, 8, 16)
 DECISION_VECTORS = ("transfer", "end_correct", "end_verbal", "pre")  # pre only where the run has it
-
-
-def digit_token_ids(tok):
-    """Per digit 1-5 the single-token variants digit_logprobs reads ("d", " d", "d)", " d)")."""
-    out = []
-    for d in range(1, 6):
-        enc = [tok(v, add_special_tokens=False).input_ids for v in (str(d), f" {d}", f"{d})", f" {d})")]
-        out.append(sorted({e[0] for e in enc if len(e) == 1}))
-    return out
 
 
 def digit_lps(lps, digit_ids):
@@ -681,22 +651,12 @@ def feed(model, cache, snap, chunk, n, deltas):
     import torch
     for layer, s in zip(cache.layers, snap):
         layer.keys, layer.values = s["keys"].expand(n, -1, -1, -1), s["values"].expand(n, -1, -1, -1)
-
-    def add(d):
-        def hook(m, a, o):
-            h = residual(o)
-            h = (h.float() + d[:, None, :]).to(h.dtype)
-            return (h,) + tuple(o[1:]) if isinstance(o, tuple) else h
-        return hook
-
-    hooks = [decoder_layers(model)[L].register_forward_hook(add(d.to(model.device))) for L, d in deltas.items()]
     try:
-        with torch.no_grad():
+        with hooked(model, [(L, add_hook(d.to(model.device)[:, None, :])) for L, d in deltas.items()]), \
+                torch.no_grad():
             logits = model(input_ids=torch.tensor([chunk] * n, device=model.device), past_key_values=cache,
                            use_cache=True, logits_to_keep=1).logits[:, -1]
     finally:
-        for hk in hooks:
-            hk.remove()
         for layer, s in zip(cache.layers, snap):
             vars(layer).clear()
             vars(layer).update(s)
@@ -732,14 +692,21 @@ def steer_conditions(model, cache, snap, chunk, conds, vecs, digit_ids, batch):
     return torch.cat(out)
 
 
-def harness_rows(harness, tok, thinking):
-    """Phase 1 and 2 rows of the harness run by question_index; checks tok renders prompts as the run did."""
+def harness_phases(harness, tok, thinking, check_render=True):
+    """A harness run's phases.csv (empty texts as ""), after checking tok renders its prompts as the run did."""
     import pandas as pd
     df = pd.read_csv(Path(harness) / "phases.csv", dtype={"reasoning": str, "generated_text": str})
     df = df.fillna({"reasoning": "", "generated_text": ""})
     first = df[df.phase == 1].sort_values("question_index").prompt.iloc[0]
-    assert render(tok, first, thinking, False) == json.loads((Path(harness) / "params.json").read_text())[
-        "rendered_example"], f"{harness}: rendered prompt differs from the harness run's"
+    assert not check_render or render(tok, first, thinking, False) == json.loads(
+        (Path(harness) / "params.json").read_text())["rendered_example"], \
+        f"{harness}: rendered prompt differs from the harness run's"
+    return df
+
+
+def harness_rows(harness, tok, thinking):
+    """Phase 1 and 2 rows of the harness run by question_index (harness_phases' render check)."""
+    df = harness_phases(harness, tok, thinking)
     return {p: df[df.phase == p].set_index("question_index").sort_index() for p in (1, 2)}
 
 
@@ -792,10 +759,9 @@ def run_decision(model, tok, run, cfg):
         return traces[p][q]
 
     ok = (h[1].truncated == 0) & (h[2].truncated.reindex(h[1].index) == 0)
-    if (run / "eval_items.json").exists():
-        evals = json.loads((run / "eval_items.json").read_text())["question_index"]
-    elif cfg.get("pre_run"):  # the pre-trace run's eval items (Think RL 2300)
+    if not (run / "eval_items.json").exists() and cfg.get("pre_run"):  # reuse the pre-trace run's eval items
         (run / "eval_items.json").write_text((Path(cfg["pre_run"]) / "eval_items.json").read_text())
+    if (run / "eval_items.json").exists():
         evals = json.loads((run / "eval_items.json").read_text())["question_index"]
     else:
         evals = write_evals(run, h[1][ok].reset_index(), cfg["n_eval_cell"])
@@ -813,9 +779,8 @@ def run_decision(model, tok, run, cfg):
                                   np.where(items.question_index.isin(con), "construction", "excluded"))
         save_csv(run / "decision_items.csv", items)
         seen, hs, t0 = {}, [], time.time()
-        hooks = [decoder_layers(model)[L].register_forward_hook(
-            lambda m, a, o, L=L: seen.update({L: residual(o)[0, -1].float().cpu()})) for L in layers]
-        try:
+        with hooked(model, [(L, lambda m, a, o, L=L: seen.update({L: residual(o)[0, -1].float().cpu()}))
+                            for L in layers]):
             for n, q in enumerate(con):
                 ids, ans = trace(1, q)
                 with torch.no_grad():
@@ -824,9 +789,6 @@ def run_decision(model, tok, run, cfg):
                 hs.append(torch.stack([seen[L] for L in layers]))
                 if n % 100 == 0:
                     print(f"  construction {n + 1}/{len(con)}: {ans + 1} tokens, {time.time() - t0:.0f}s", flush=True)
-        finally:
-            for hk in hooks:
-                hk.remove()
         torch.save(dict(layers=layers, question_index=con, h=torch.stack(hs, 1).half()), run / "decision_hiddens.pt")
         build_decision(run, cfg["transfer"], cfg.get("pre_vectors"))
     vecs = torch.load(run / "vectors.pt")
@@ -888,6 +850,10 @@ def run_decision(model, tok, run, cfg):
 
 # ---- Modal ---------------------------------------------------------------------------------
 
+STAGES = {"notrace": run_notrace, "gate": run_gate, "reason": run_reason, "pretrace": run_pretrace,
+          "trace_diag": run_trace_diag, "decision": run_decision}
+
+
 def run_dir(cfg):
     return Path("/results") / f"steer-{cfg['model'].split('/')[-1]}-{cfg['tag']}"
 
@@ -901,10 +867,10 @@ def stage(cfg: dict) -> str:
     cache.commit()
     run = run_dir(cfg)
     run.mkdir(parents=True, exist_ok=True)
+    if cfg["stage"] in DEFAULT_LAYERS and not cfg.get("layers"):
+        cfg["layers"] = DEFAULT_LAYERS[cfg["stage"]](len(decoder_layers(model)))
     t0 = time.time()
-    {"notrace": run_notrace, "gate": run_gate, "reason": run_reason, "pretrace": run_pretrace,
-     "trace_diag": run_trace_diag, "decision": run_decision}[cfg["stage"]](
-        model, tok, run, cfg)
+    STAGES[cfg["stage"]](model, tok, run, cfg)
     name = cfg["stage"] if cfg["stage"] != "reason" else f"reason_L{cfg['layer']}_{cfg['vector']}_T{cfg['temperature']:g}"
     (run / f"{name}_params.json").write_text(json.dumps(
         {**cfg, "minutes": round((time.time() - t0) / 60, 1), "torch": torch.__version__,
@@ -919,6 +885,11 @@ def spawn(gpu, **cfg):
     print(f"spawned {cfg['stage']} steer-{cfg['model'].split('/')[-1]}-{cfg['tag']}: {call.object_id}")
 
 
+def ints(s):
+    """"16,20,24" -> [16, 20, 24]; "" -> []."""
+    return [int(x) for x in s.split(",")] if s else []
+
+
 @app.local_entrypoint()
 def notrace(model: str, thinking: str, tag: str = "main", n: int = 1000, gpu: str = "H200", batch: int = 32,
             questions: str = "popqa", answer_prefix: str = "", chat_template_from: str = ""):
@@ -929,15 +900,14 @@ def notrace(model: str, thinking: str, tag: str = "main", n: int = 1000, gpu: st
 
 @app.local_entrypoint()
 def gate(model: str, thinking: str, tag: str = "main", gpu: str = "H200", batch: int = 32, questions: str = "popqa",
-         answer_prefix: str = "", chat_template_from: str = "", plan: str = "", layers: str = "16,20,24,28,32",
-         alphas: str = ""):
-    """--plan stages: STEERING-STAGES-SPEC.md Step 1 sub-steps 2-4 (--layers: L* candidates); --alphas overrides the
-    real vector's doses (default: -2..2, or -8..8 with --plan stages)."""
+         answer_prefix: str = "", chat_template_from: str = "", plan: str = "", layers: str = "", alphas: str = ""):
+    """--plan stages: STEERING-STAGES-SPEC.md Step 1 sub-steps 2-4 (--layers: L* candidates, default stages_layers);
+    --alphas overrides the real vector's doses (default: -2..2, or -8..8 with --plan stages)."""
     assert not answer_prefix or thinking == "native", "--answer-prefix follows the force-closed think block"
     assert plan in ("", "stages"), "--plan stages or nothing"
     spawn(gpu, stage="gate", model=model, thinking=thinking, tag=tag, batch=batch, questions=questions,
-          answer_prefix=answer_prefix, chat_template_from=chat_template_from, plan=plan,
-          layers=[int(L) for L in layers.split(",")], alphas=[int(a) for a in alphas.split(",")] if alphas else [])
+          answer_prefix=answer_prefix, chat_template_from=chat_template_from, plan=plan, layers=ints(layers),
+          alphas=ints(alphas))
 
 
 @app.local_entrypoint()
@@ -953,29 +923,30 @@ def reason(model: str, thinking: str, layer: int, tag: str = "main", alphas: str
            positions: str = "think,start,post", vector: str = "real", temperature: float = 0.0, seed: int = 42,
            n: int = 300, budget: int = 4096, gpu: str = "H200", batch: int = 32, questions: str = "popqa"):
     assert thinking in ("native", "on"), "reasoning mode needs a thinking checkpoint"
-    spawn(gpu, stage="reason", model=model, thinking=thinking, tag=tag, layer=layer,
-          alphas=[int(a) for a in alphas.split(",")], positions=positions.split(","), vector=vector,
-          temperature=temperature, seed=seed, n=n, budget=budget, batch=batch, questions=questions)
+    spawn(gpu, stage="reason", model=model, thinking=thinking, tag=tag, layer=layer, alphas=ints(alphas),
+          positions=positions.split(","), vector=vector, temperature=temperature, seed=seed, n=n, budget=budget,
+          batch=batch, questions=questions)
 
 
 @app.local_entrypoint()
-def trace_diag(model: str, thinking: str, tag: str = "main", condition: str = "unsteered_T0.6",
-               layers: str = "24,40,48,56", gpu: str = "H200"):
-    spawn(gpu, stage="trace_diag", model=model, thinking=thinking, tag=tag, condition=condition,
-          layers=[int(L) for L in layers.split(",")])
+def trace_diag(model: str, thinking: str, tag: str = "main", condition: str = "unsteered_T0.6", layers: str = "",
+               gpu: str = "H200"):
+    """--layers default: trace_diag_layers of the model's depth."""
+    spawn(gpu, stage="trace_diag", model=model, thinking=thinking, tag=tag, condition=condition, layers=ints(layers))
 
 
 @app.local_entrypoint()
 def decision(model: str, harness_tag: str, thinking: str = "native", tag: str = "decision",
-             transfer_run: str = "steer-Olmo-3.1-32B-Instruct-main", pre_run: str = "",
-             layers: str = "16,20,24,28,32,36,40,44,48", alphas: str = "-16,-8,-4,-2,-1,1,2,4,8,16", gpu: str = "H200",
+             transfer_run: str = TRANSFER_RUN, pre_run: str = "", layers: str = "",
+             alphas: str = ",".join(map(str, DECISION_ALPHAS)), gpu: str = "H200",
              n_eval_cell: int = 150, chunk: int = 20, kv_gb: float = 40.0, max_rows: int = 256):
-    """--pre-run: pre-trace run whose `real` is V_pre and whose eval_items.json is reused (Think RL 2300).
-    --kv-gb: memory for the per-row prefix cache copies (32B bf16 weights take ~64 GB of the H200's 141)."""
+    """--pre-run: pre-trace run whose `real` is V_pre and whose eval_items.json is reused. --layers default:
+    sweep_layers of the model's depth. --kv-gb: memory for the per-row prefix cache copies (32B bf16 weights take
+    ~64 GB of the H200's 141)."""
     assert thinking in ("native", "on"), "the decision point follows a reasoning trace"
     spawn(gpu, stage="decision", model=model, thinking=thinking, tag=tag, harness_tag=harness_tag,
           harness=f"/results/{harness_tag}", transfer_run=transfer_run, transfer=f"/results/{transfer_run}/vectors.pt",
           pre_run=f"/results/{pre_run}" if pre_run else "",
           pre_vectors=f"/results/{pre_run}/vectors.pt" if pre_run else "",
-          layers=[int(L) for L in layers.split(",")], alphas=[int(a) for a in alphas.split(",")],
-          n_eval_cell=n_eval_cell, chunk=chunk, kv_gb=kv_gb, max_rows=max_rows)
+          layers=ints(layers), alphas=ints(alphas), n_eval_cell=n_eval_cell, chunk=chunk, kv_gb=kv_gb,
+          max_rows=max_rows)

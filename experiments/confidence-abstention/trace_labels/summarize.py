@@ -1,4 +1,7 @@
-"""Merge two judge passes + tiebreaks into trace_labels.csv and compute trace_labels_summary.json."""
+"""Merge two judge passes + tiebreaks into trace_labels.csv and compute trace_labels_summary.json.
+
+    python trace_labels/summarize.py results/<tag>     # reads <tag>/trace_judging/, writes into <tag>/
+"""
 import json
 import re
 import sys
@@ -8,35 +11,34 @@ import pandas as pd
 from scipy.stats import fisher_exact
 from sklearn.metrics import cohen_kappa_score
 
-RUN = Path(sys.argv[1] if len(sys.argv) > 1 else "results/80b-thinking")
-J = RUN / "trace_judging"
 KINDS = ["RESOLVE", "JUDGE", "MIXED", "OTHER"]
 FIELDS = ["kind", "candidate", "candidate_in_options", "decision_reason", "rationale"]
 UNCERTAINTY = re.compile(r"\b(not sure|unsure|don'?t know|do not know|can'?t recall|cannot recall|"
                          r"don'?t remember|can'?t remember|not certain|i think|maybe|i'?m not confident)\b", re.I)
 
 
-def load(pattern):
+def load(J, pattern):
     rows = [json.loads(l) for f in sorted(J.glob(pattern)) for l in open(f) if l.strip()]
     return pd.DataFrame(rows).drop_duplicates("id", keep="last").set_index("id")
 
 
-def traces():
-    p = pd.read_csv(RUN / "phases.csv")
-    v = pd.read_csv(RUN / "verbal.csv")
+def traces(run):
+    p = pd.read_csv(run / "phases.csv")
+    v = pd.read_csv(run / "verbal.csv")
     p1 = p[p.phase == 1].set_index("question_index")
     p2 = p[p.phase == 2].set_index("question_index")
     return p1, p2, v.set_index("question_index")
 
 
-def merge_labels(s):
-    a, b = load("labels_a_*.jsonl"), load("labels_b_*.jsonl")
+def merge_labels(J, s):
+    """Sample rows s (by id) joined with judge A's labels, B's where they agree, the tiebreak's where they differ."""
+    a, b = load(J, "labels_a_*.jsonl"), load(J, "labels_b_*.jsonl")
     assert set(a.index) == set(b.index) == set(s.index), (len(a), len(b), len(s))
     a, b = a.loc[s.index], b.loc[s.index]
     disagreed = a.kind != b.kind
     final = a[FIELDS].copy()
     if disagreed.any():
-        t = load("labels_tiebreak_*.jsonl")
+        t = load(J, "labels_tiebreak_*.jsonl")
         missing = set(disagreed[disagreed].index) - set(t.index)
         assert not missing, f"{len(missing)} disagreements lack a tiebreak"
         final.loc[disagreed] = t.loc[disagreed[disagreed].index, FIELDS].values
@@ -49,9 +51,10 @@ def merge_labels(s):
     return df, a, b
 
 
-def merge():
-    df, a, b = merge_labels(pd.read_csv(J / "sample.csv").set_index("id"))
-    p1, p2, v = traces()
+def merge(run):
+    J = run / "trace_judging"
+    df, a, b = merge_labels(J, pd.read_csv(J / "sample.csv").set_index("id"))
+    p1, p2, v = traces(run)
     text = {}
     for i, r in df.iterrows():
         text[i] = (p2 if r.set in "AB" else v).loc[r.question_index, "reasoning"]
@@ -64,7 +67,7 @@ def rate(num, den):
     return {"rate": round(num / den, 3) if den else None, "num": round(float(num), 1), "den": round(float(den), 1)}
 
 
-def summary(df, a, b):
+def summary(df, a, b, run):
     out = {}
     out["agreement"] = {
         "cohen_kappa_kind": round(cohen_kappa_score(a.kind, b.kind), 3),
@@ -83,7 +86,7 @@ def summary(df, a, b):
     out["judge_plus_mixed_share_of_abstentions"] = round(df[df.set == "A"].kind.isin(["JUDGE", "MIXED"]).mean(), 3)
 
     # A = all abstentions; B = 100/100 sample of answered rows, reweighted to the answered population
-    p = pd.read_csv(RUN / "phases.csv")
+    p = pd.read_csv(run / "phases.csv")
     answered = p[(p.phase == 2) & (p.truncated == 0) & (p.is_nota == 0)]
     stratum_n = answered.is_correct.value_counts()
     ab = df[df.set.isin(["A", "B"])].copy()
@@ -134,23 +137,23 @@ def summary(df, a, b):
     return out
 
 
-def main():
-    df, a, b, text = merge()
+def main(run):
+    df, a, b, text = merge(run)
     cols = ["set", "question_index", "phase", "is_correct", "is_nota", "confidence_class", "phase1_correct",
             "gt_position", "final_answer", "previous_answer", "kind", "candidate", "candidate_in_options",
             "candidate_correct", "decision_reason", "uncertainty_phrases", "rationale", "disagreed", "kind_a", "kind_b"]
-    df.reindex(columns=cols).to_csv(RUN / "trace_labels.csv")  # build_batches samples lack confidence_class, previous_answer
-    s = summary(df, a, b)
-    (RUN / "trace_labels_summary.json").write_text(json.dumps(s, indent=2, default=str))
+    df.reindex(columns=cols).to_csv(run / "trace_labels.csv")  # build_batches samples lack confidence_class, previous_answer
+    s = summary(df, a, b, run)
+    (run / "trace_labels_summary.json").write_text(json.dumps(s, indent=2, default=str))
     # 40-row human audit: 10 per kind present, topped up from disagreed rows
     audit = pd.concat([g.sample(min(10, len(g)), random_state=0) for _, g in df.groupby("kind")])
     rest = df[(df.disagreed == 1) & ~df.index.isin(audit.index)]
     audit = pd.concat([audit, rest.sample(min(40 - len(audit), len(rest)), random_state=0)])
     audit = audit.assign(trace=[text[i] for i in audit.index], human_kind="", human_agrees="")
     audit[["set", "question", "kind", "candidate", "decision_reason", "rationale", "human_kind", "human_agrees", "trace"]] \
-        .to_csv(J / "human_audit.csv")
+        .to_csv(run / "trace_judging" / "human_audit.csv")
     print(json.dumps(s, indent=2, default=str))
 
 
 if __name__ == "__main__":
-    main()
+    main(Path(sys.argv[1] if len(sys.argv) > 1 else "results/80b-thinking"))

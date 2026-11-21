@@ -1,9 +1,13 @@
-"""Judge batches of 5 for the abstentions of the reframed Phase-2 runs (S = skip, N = neutral)."""
-import json
+"""Judge batches of 5 for the abstentions of the reframed Phase-2 runs (S = skip, N = neutral).
+
+    python trace_labels/build_reframed.py [results]    # -> results/80b-thinking-reframed-judging/trace_judging/
+"""
 import sys
 from pathlib import Path
 
 import pandas as pd
+
+from build_batches import write_batches
 
 RESULTS = Path(sys.argv[1] if len(sys.argv) > 1 else "results")
 BATCH_SIZE = 5
@@ -22,16 +26,8 @@ def main():
                              gt_position=int(r.gt_position), final_answer=5, question=r.question,
                              phase2_instruction=r.prompt.split("Remember,")[0].replace("You will be given a 4-way multiple choice question. ", "").strip(),
                              options={k: r[f"choice_{k}_arranged"] for k in (1, 2, 3, 4)}, reasoning=r.reasoning))
-    out = RESULTS / "80b-thinking-reframed-judging" / "trace_judging"
-    out.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(rows).drop(columns=["reasoning", "options"]).to_csv(out / "sample.csv", index=False)
-    order = pd.Series(range(len(rows))).sample(frac=1, random_state=0).tolist()
-    for b in range(-(-len(rows) // BATCH_SIZE)):
-        with open(out / f"batch_{b:03d}.jsonl", "w") as f:
-            for i in order[b * BATCH_SIZE:(b + 1) * BATCH_SIZE]:
-                r = rows[i]
-                f.write(json.dumps({k: r[k] for k in ("id", "phase", "phase2_instruction", "question", "options",
-                                                      "final_answer", "reasoning")}) + "\n")
+    write_batches(rows, RESULTS / "80b-thinking-reframed-judging" / "trace_judging", BATCH_SIZE,
+                  ("id", "phase", "phase2_instruction", "question", "options", "final_answer", "reasoning"))
     print(pd.DataFrame(rows).set.value_counts().to_dict(), "total", len(rows))
 
 

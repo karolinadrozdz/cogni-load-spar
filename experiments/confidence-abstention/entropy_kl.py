@@ -1,13 +1,14 @@
 """ENTROPY-SPEC.md Experiment B: next-token distributions of two checkpoints at matched contexts.
 
     modal run --detach entropy_kl.py::main --pair dpo-rl750     # pairs: sft-dpo, dpo-rl750, rl750-rl2300, dpo-rl2300
+    python entropy_kl.py summarize                               # results/entropy-kl/<pair>.csv.gz -> summary CSVs
 
-For each item of the 300 steering eval items and each source (the earlier and the later checkpoint's own Phase 2
+Checkpoints and pairs: runs.KL_CHECKPOINTS / KL_PAIRS. For each of the 300 steering eval items and each source (the earlier and the later checkpoint's own Phase 2
 trace from its harness run), one teacher-forced forward pass per model over prompt + continuation. At every position
 that predicts a generated token: entropies, KL(later || earlier / T) for T in TEMPS, top-1 agreement, and the slope
 and R^2 of later on earlier logits over the earlier model's top 50. Output: /results/entropy-kl/<pair>.csv.gz
 (csv, not parquet: the steering image ends in add_local layers, so pyarrow cannot be installed on top of it).
-system_prompt: default system prompt of the template the trace was rendered with (3.0 / 3.1).
+system_prompt: version of the template default system prompt the trace was rendered with (runs.SYSTEM_PROMPTS).
 pos_tag: q1..q5 = fifth of the trace (tokens through the one completing "</think>"), answer = first content token,
 post = the rest ("\\n\\n" after </think>, content tokens after the first).
 """
@@ -17,19 +18,15 @@ from pathlib import Path
 
 import modal
 
-from steering_modal import HERE, cache, hf_secret, image, load_model, render, results, trace_positions
+from prompts import SYSTEM_OPEN, system_prompt
+from runs import KL_CHECKPOINTS, KL_PAIRS, STEER_EVAL_RUN, SYSTEM_PROMPTS, THINK, think_tag
+from steering_modal import (HERE, cache, harness_phases, hf_secret, image, load_model, render, results,
+                            trace_positions)
 
-CHECKPOINTS = {
-    "sft": ("allenai/Olmo-3-32B-Think-SFT", "olmo32b-popqa-think-sft-main"),
-    "dpo": ("allenai/Olmo-3-32B-Think-DPO", "olmo32b-popqa-think-dpo"),
-    "rl750": ("allenai/Olmo-3-32B-Think", "olmo32b-popqa-think-rl-main"),
-    "rl2300": ("allenai/Olmo-3.1-32B-Think", "olmo32b-popqa-think-rl31-main"),
-}
-PAIRS = ("sft-dpo", "dpo-rl750", "rl750-rl2300", "dpo-rl2300")
-EVAL_ITEMS = "steer-Olmo-3.1-32B-Think-main/eval_items.json"
-SYSTEM_PROMPTS = {"You are a helpful AI assistant.": "3.0",  # Olmo-3.1 Think differs from 3.0 only in this default
-                  "You are Olmo, a helpful AI assistant built by Ai2. Your date cutoff is December 2024, and your model "
-                  "weights are available at https://huggingface.co/allenai.": "3.1"}
+CHECKPOINTS = {c: (THINK[label][1], think_tag(label)) for c, label in KL_CHECKPOINTS.items()}  # -> (model, harness tag)
+PAIRS = KL_PAIRS
+EVAL_ITEMS = f"{STEER_EVAL_RUN}/eval_items.json"
+THINKING = "native"  # the Think checkpoints' --thinking mode
 TEMPS = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2)
 CHUNK = 1024  # positions per logit block: 1024 x ~100k float32 = ~0.4 GB per model
 
@@ -92,21 +89,15 @@ def sequence_stats(model_e, model_l, ids, start, chunk=CHUNK):
     return {key: np.concatenate([o[key] for o in out]) for key in out[0]}
 
 
-def system_prompt(text):
-    if "<|im_start|>system\n" not in text:
-        return "none"
-    return SYSTEM_PROMPTS[text.split("<|im_start|>system\n", 1)[1].split("<|im_end|>", 1)[0]]
+def template_version(text):
+    """runs.SYSTEM_PROMPTS name of the system prompt a rendered trace carries; "none" without one."""
+    return SYSTEM_PROMPTS[system_prompt(text)] if SYSTEM_OPEN in text else "none"
 
 
 def load_traces(results_root, tag, items, n, tok, check_render=True):
-    """Phase 2 rows of the eval items; checks tok renders prompts exactly as the harness run did."""
-    import json
-    import pandas as pd
-    df = pd.read_csv(results_root / tag / "phases.csv", dtype={"reasoning": str, "generated_text": str})
-    first = df[df.phase == 1].sort_values("question_index").prompt.iloc[0]
-    assert not check_render or render(tok, first, "native", False) == json.loads((results_root / tag / "params.json").read_text())[
-        "rendered_example"], f"{tag}: rendered prompt differs from the harness run's"
-    df = df[(df.phase == 2) & df.question_index.isin(items)].fillna({"reasoning": "", "generated_text": ""})
+    """Phase 2 rows of the eval items (first n by question_index); checks tok renders prompts as the harness run did."""
+    df = harness_phases(results_root / tag, tok, THINKING, check_render)
+    df = df[(df.phase == 2) & df.question_index.isin(items)]
     assert len(df) == len(items), f"{tag}: {len(df)} of {len(items)} eval items in Phase 2"
     return df.sort_values("question_index").head(n)
 
@@ -122,12 +113,13 @@ def run_pair(model_e, model_l, toks, results_root, pair, n, check_render=True):
         tok = toks[source]
         df = load_traces(results_root, CHECKPOINTS[source][1], items, n, tok, check_render)
         for m, r in enumerate(df.itertuples()):
-            text = render(tok, r.prompt, "native", False)
+            text = render(tok, r.prompt, THINKING, False)
             ids, pe, trace, ans = trace_positions(tok, text, r)
             s = sequence_stats(model_e, model_l, ids, pe)
             n_gen = len(ids) - 1 - pe
             frames.append(pd.DataFrame(dict(
-                item=r.question_index, source=source, system_prompt=system_prompt(text), pos_tag=pos_tags(n_gen, len(trace) + 1, None if ans is None else ans - pe),
+                item=r.question_index, source=source, system_prompt=template_version(text),
+                pos_tag=pos_tags(n_gen, len(trace) + 1, None if ans is None else ans - pe),
                 H_e=s["H_e"], H_l=s["H_l"], **{f"kl_T{T}": s["kl"][:, i] for i, T in enumerate(TEMPS)},
                 top1_agree=s["top1_agree"], slope=s["slope"], r2=s["r2"])))
             if m % 50 == 0:

@@ -18,7 +18,7 @@ import torch
 from transformers import AutoTokenizer
 
 import steering_modal as sm
-from abstention_modal import answer_prompt, split_think
+from prompts import answer_prompt, split_think
 
 MODEL = "Qwen/Qwen3-0.6B"
 
@@ -70,13 +70,22 @@ def phase2_texts(tok, n, thinking="on"):
     return [sm.render(tok, answer_prompt(2, *sm.item(data, 1, i)[:2]), thinking, False) for i in range(n)]
 
 
-def test_alpha0_identity(model, tok):
-    # two prompts start a short trace so they close </think> and hit EOS within the budget; one truncates
+def short_trace_texts(tok, third="Short answer: I know this, it is option"):
+    """Three Phase 2 prompts, two with a short trace started so they close </think> and hit EOS within ~80 tokens;
+    one truncates."""
     texts = phase2_texts(tok, 3)
-    texts = [texts[0], texts[1] + "<think>\nI recall this one; it is option 2.\n", texts[2] + "<think>\nShort answer: I know this, it is option"]
-    v = torch.randn(model.config.hidden_size, generator=torch.Generator().manual_seed(1))
+    return [texts[0], texts[1] + "<think>\nI recall this one; it is option 2.\n", texts[2] + "<think>\n" + third]
+
+
+def seeded(model, seed):
+    return torch.randn(model.config.hidden_size, generator=torch.Generator().manual_seed(seed))
+
+
+def test_alpha0_identity(model, tok):
+    texts = short_trace_texts(tok)
+    v = seeded(model, 1)
     base = sm.generate(model, tok, texts, 80, batch=3)
-    for mode in ("start", "think", "post"):
+    for mode in ("start", "think", "trace", "post"):
         zero = sm.generate(model, tok, texts, 80, batch=3, steer=(14, v, 0, mode))
         assert [g["ids"] for g in zero] == [g["ids"] for g in base], mode
         pushed = sm.generate(model, tok, texts, 80, batch=3, steer=(14, v, 8, mode))
@@ -87,6 +96,25 @@ def test_alpha0_identity(model, tok):
             print(f"  {mode:5s}: steered {g['steered']:3d} of {len(g['ids'])} generated "
                   f"(</think> completed at token {c}, {g['finish_reason']})")
         print(f"{mode}: alpha 0 identical to no hook; alpha 8 changed {changed}/3 generations")
+
+
+def test_trace_mode(model, tok):
+    """trace steers no prompt position (the prefill call is untouched, so even a large dose keeps the first generated
+    token), and on the same generation the steered-position count of think equals start + trace."""
+    texts = short_trace_texts(tok, "Short answer: it is option")
+    v = seeded(model, 1)
+    base = sm.generate(model, tok, texts, 80, batch=3)
+    counts = {m: [g["steered"] for g in sm.generate(model, tok, texts, 80, batch=3, steer=(14, v, 0, m))]
+              for m in ("start", "think", "trace")}
+    assert counts["start"] == [1, 1, 1], counts["start"]
+    assert [t == s + r for t, s, r in zip(counts["think"], counts["start"], counts["trace"])] == [True] * 3, counts
+    for text, g in zip(texts, base):
+        n = len(tok(text).input_ids)
+        assert not any(sm.steered_mask("trace", n, g["ids"], tok, g["finish_reason"])[:n]), "trace marks a prompt position"
+    pushed = sm.generate(model, tok, texts, 80, batch=3, steer=(14, v, 50, "trace"))
+    assert [p["ids"][0] for p in pushed] == [b["ids"][0] for b in base], "trace changed the token the prefill produces"
+    print(f"trace: steered counts start {counts['start']} + trace {counts['trace']} = think {counts['think']}; "
+          f"alpha 50 keeps the first token, changed {sum(p['ids'] != b['ids'] for p, b in zip(pushed, base))}/3 generations")
 
 
 def test_selection():
@@ -246,10 +274,8 @@ def test_trace_diag(model, tok, run, cfg, layers):
 def test_probe_recompute(model, tok):
     """Manipulation check (b): the steered recompute reproduces generation's first-answer-token distribution, and the
     probe moves with alpha downstream of the steered layer."""
-    texts = phase2_texts(tok, 3)
-    texts = [texts[0], texts[1] + "<think>\nI recall this one; it is option 2.\n", texts[2] + "<think>\nShort answer: I know this, it is option"]
-    v = torch.randn(model.config.hidden_size, generator=torch.Generator().manual_seed(1))
-    u = torch.randn(model.config.hidden_size, generator=torch.Generator().manual_seed(2))
+    texts = short_trace_texts(tok)
+    v, u = seeded(model, 1), seeded(model, 2)
     u /= u.norm()
     steered_rows = 0
     for mode in ("start", "think", "post"):
@@ -404,7 +430,7 @@ def test_decision_e2e(model, tok):
                      for v, L, a in conds])
     d = dict(single=(batched - single).abs().max(), stored=(batched - stored).abs().max(),
              full_forward=(batched - ref).abs().max())
-    print(f"batched vs one at a time / stored rows / full forward: max |diff| "
+    print("batched vs one at a time / stored rows / full forward: max |diff| "
           + " / ".join(f"{x:.1e}" for x in d.values()) + f"; {len(conds)} conditions batched {t_batched:.2f}s, "
           f"one at a time {t_single:.2f}s")
     assert all(x < 1e-3 for x in d.values())
@@ -483,6 +509,7 @@ if __name__ == "__main__":
     test_decision_cache_olmo3()
     model, tok = sm.load_model(MODEL, "cpu")
     test_alpha0_identity(model, tok)
+    test_trace_mode(model, tok)
     if "e2e" in sys.argv:
         run = test_e2e(model, tok)
         test_stages_gate(model, tok, run)
