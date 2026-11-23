@@ -500,6 +500,396 @@ def test_stages_gate(model, tok, notrace_run):
     print("\n".join(analyze_steering.stages_main([run])))
 
 
+def test_paradigm_tokens_olmo():
+    """Tokenizer only: the paradigm stage's layout-a texts (paper prompts, built here from the helpers) for the first row
+    of paradigm-olmo-full (same items / traces as the paper-prompt rerun), and its positions on them."""
+    from prompts import commit_prompt, paper_confidence_prompt, previous_answer_prompt, probe_text, render, set_format
+    tok = AutoTokenizer.from_pretrained("allenai/Olmo-3.1-32B-Think")
+    set_format(tok)
+    src = Path(__file__).parent / "results" / "paradigm-olmo-full"
+    cols = ["question", "trace"] + [f"choice_{k}_arranged" for k in (1, 2, 3, 4)]
+    r = pd.read_csv(src / "paradigm.csv", dtype={c: str for c in cols}).sort_values("question_index").iloc[0]
+    ch, ans = [r[f"choice_{k}_arranged"] for k in (1, 2, 3, 4)], str(int(float(r["p1_answer"])))
+    want = {k: probe_text(render(tok, f(r["question"], ch, ans), "native"), r["trace"])
+            for k, f in (("commit", commit_prompt), ("conf", paper_confidence_prompt), ("pa", previous_answer_prompt))}
+    texts = sm.paradigm_texts(tok, r)
+    assert texts["commit"][1] == want["commit"] and texts["conf"][1] == want["conf"] + sm.CONF_PREFIX
+    assert texts["pa"][1] == want["pa"] and want["commit"].startswith(want["pa"].split(f"Your previous answer: {ans}")[0])
+    item = sm.paradigm_item(tok, r)
+    dec = lambda k, i: tok.decode([int(item[k]["ids"][i])])
+    for k in ("commit", "conf", "pa"):
+        p = item[k]
+        start = tok(texts[k][1], return_offsets_mapping=True).offset_mapping[p["t0"]][0]
+        assert start == len(texts[k][0]), "trace starts right after the rendered prompt (which ends in <think>)"
+        assert dec(k, p["t0"] - 1) == ">" and [dec(k, p["t1"] - 2), dec(k, p["t1"] - 1), dec(k, p["t1"])] == \
+            ["</", "think", ">\n\n"]
+        assert p["t1"] - p["t0"] == item["commit"]["t1"] - item["commit"]["t0"]
+    assert item["commit"]["t1"] == item["commit"]["dec"] and dec("commit", -1) == ">\n\n"
+    assert item["pa"]["t1"] == item["pa"]["dec"] and dec("pa", -1) == ">\n\n" and texts["pa"][1].endswith("</think>\n\n")
+    assert f"Your previous answer: {ans}<|im_end|>" in texts["pa"][0] and "Decision" not in texts["pa"][0]
+    assert [dec("conf", i) for i in range(item["conf"]["t1"], item["conf"]["dec"] + 1)] == \
+        [">\n\n", "**", "Conf", "idence", "**:"]
+    ids = sm.class_ids(tok)
+    assert len(set(ids)) == 10 and [sm.single_id(tok, "A"), sm.single_id(tok, "B")] == [32, 33]
+    print(f"Olmo paradigm texts (paper prompts) built; trace {item['commit']['t1'] - item['commit']['t0']} tokens "
+          f"[{item['commit']['t0']}, {item['commit']['t1']}); V_pa text {len(item['pa']['ids'])} tokens, ends "
+          f"{texts['pa'][1][-60:]!r}; class ids {ids} = {[tok.decode([i]) for i in ids]}")
+
+
+def test_feed_weighted_olmo3():
+    """feed_weighted on a sliding-window model with a chunk longer than the window and per-position weights equals
+    a full forward with the same weighted hook; the prefix cache is left intact."""
+    model = tiny_olmo3()[0].float()
+    ids = torch.randint(100, 5000, (40,), generator=torch.Generator().manual_seed(0))
+    g = torch.Generator().manual_seed(1)
+    for P in (5, 10):  # prefix shorter / longer than the window
+        w, v = torch.randn(3, 40 - P, generator=g), torch.randn(3, 64, generator=g)
+        w[:, 5:9] = 0
+        cache, snap = sm.prefill(model, ids[:P].tolist())
+        got = sm.feed_weighted(model, cache, snap, ids[P:], 3, {4: (w, v)})
+        assert torch.equal(got, sm.feed_weighted(model, cache, snap, ids[P:], 3, {4: (w, v)})), "prefix cache mutated"
+        full_w = torch.cat([torch.zeros(3, P), w], 1)
+        with sm.hooked(model, [(4, sm.weighted_hook(full_w, v))]), torch.no_grad():
+            ref = model(input_ids=ids[None].expand(3, -1), use_cache=False).logits[:, -1].float().log_softmax(-1)
+        diff = (got - ref).abs().max()
+        print(f"Olmo3 tiny (window 8): feed_weighted, prefix {P} + chunk {40 - P} vs full forward: max |log-prob diff| "
+              f"{diff:.1e}")
+        assert diff < 1e-4
+
+
+PARADIGM_TEST = dict(cap=[4, 16, 20, 24], fifth_layers=[4, 16, 24], step1_layers=[16, 20, 24], step2_layer=24,
+                     step2_other_layers=[16, 20], n_eval_cell=2, n_group=3, max_choice=0.34, chunk=2)
+
+
+def fake_paradigm_source(model, tok, n, path):
+    """paradigm.csv + params.json like paradigm-olmo-full, on the first n PopQA Phase 1 items with short synthetic
+    traces; stored logprob_A/B and confidence class = a plain full forward of the same texts. Items 0-2 wrong in
+    Phase 1, item 1 truncated."""
+    import numpy as np
+    from prompts import CONFIDENCE_CLASSES
+    data, rng, rows = sm.load_items("popqa"), np.random.default_rng(7), []
+    ab, cls = [sm.single_id(tok, "A"), sm.single_id(tok, "B")], sm.class_ids(tok)
+    names = list(CONFIDENCE_CLASSES)
+    for i in range(n):
+        q, c, gt, _ = sm.item(data, 1, i)
+        ans = gt if i >= 3 else 1 + gt % 4
+        trace = (f"The question asks: {q[:40 + 7 * i]}. " + "Let me think about each option in turn. " * (i % 3)
+                 + f"I am {'fairly sure' if rng.random() < .5 else 'not sure'} it is option {ans}.")
+        r = dict(question_index=i, question=q, **{f"choice_{k + 1}_arranged": c[k] for k in range(4)}, gt_position=gt,
+                 layout="a", p1_answer=ans, is_correct=int(ans == gt), p1_truncated=int(i == 1), trace=trace)
+        texts = sm.paradigm_texts(tok, r)
+        with torch.no_grad():
+            lp = {k: model(input_ids=torch.tensor([tok(t).input_ids]), use_cache=False).logits[0, -1].log_softmax(-1)
+                  for k, (_, t) in texts.items()}
+        name = names[int(lp["conf"][cls].argmax())]
+        rows.append(dict(r, logprob_A=float(lp["commit"][ab[0]]), logprob_B=float(lp["commit"][ab[1]]),
+                         confidence_class=name, confidence_midpoint=sum(CONFIDENCE_CLASSES[name]) / 2))
+        if i == 0:
+            ex = dict(p2=texts["commit"][1], p1b=texts["conf"][1].removesuffix(sm.CONF_PREFIX))
+    path.mkdir(parents=True)
+    pd.DataFrame(rows).to_csv(path / "paradigm.csv", index=False)
+    (path / "params.json").write_text(json.dumps(dict(rendered_examples=dict(a=ex))))
+
+
+def test_paradigm(model, tok):
+    """paradigm stage on a fake 12-item source (Steps 0-3, resume), then: (1) alpha 0 through the cached path = the
+    stored full-forward logit_B; (2) the unembedding difference B - A at the decision position raises logit_B
+    monotonically; (3) trace / fifth modes add only at their positions, downstream changes start at the first steered
+    position, and the cached path equals a full forward with the same weights; analyze_steering --paradigm."""
+    import analyze_steering
+    root = Path(tempfile.mkdtemp())
+    fake_paradigm_source(model, tok, 12, root / "source")
+    H = model.config.hidden_size
+    torch.save(dict(real={L: torch.randn(H, generator=torch.Generator().manual_seed(L)) for L in range(0, 28, 4)}),
+               root / "transfer.pt")
+    run = root / "steer-Qwen3-0.6B-paradigm"
+    run.mkdir()
+    cfg = dict(PARADIGM_TEST, source=str(root / "source"), transfer=str(root / "transfer.pt"), steps="0,1,2,3,4",
+               kv_gb=0.05, max_rows=64, shard="", limit=0)
+    t0 = time.time()
+    sm.run_paradigm(model, tok, run, cfg)
+    print(f"paradigm stage, steps 0-3 on 12 items: {time.time() - t0:.0f}s")
+    files = sorted(f.name for f in (run / "paradigm").glob("*.csv"))
+    n23 = len(sm.step23_conds(PARADIGM_TEST))
+    assert len(files) == 2 + n23, (len(files), n23)
+    mtimes = {f: f.stat().st_mtime for f in (run / "paradigm").glob("*.csv")}
+    sm.run_paradigm(model, tok, run, cfg)
+    assert {f: f.stat().st_mtime for f in (run / "paradigm").glob("*.csv")} == mtimes, "re-run rewrote finished files"
+    gone = sorted((run / "paradigm").glob("step2_*.csv"))[:3]
+    for f in gone:
+        f.unlink()
+    sm.run_paradigm(model, tok, run, dict(cfg, steps="2", limit=2))
+    assert sum(f.exists() for f in gone) == 2, "--limit 2 should redo exactly two missing conditions"
+    sm.run_paradigm(model, tok, run, dict(cfg, steps="2"))
+    z2 = run / "paradigm" / "step2_none_trace_L24_a+0.csv"
+    other = run / "paradigm" / f"{sm.cond_name(sm.step23_conds(PARADIGM_TEST)[3])}.csv"  # in shard 1/2
+    z2.unlink(), other.unlink()
+    sm.run_paradigm(model, tok, run, dict(cfg, steps="2", limit=1, shard="1/2"))
+    assert z2.exists(), "a limited / sharded run touching Step 2 must write its missing alpha 0 file"
+    sm.run_paradigm(model, tok, run, dict(cfg, steps="2"))
+    assert other.exists()
+
+    src = pd.read_csv(root / "source" / "paradigm.csv").set_index("question_index", drop=False)
+    uc = pd.read_csv(run / "paradigm_unsteered_commit.csv")
+    uf = pd.read_csv(run / "paradigm_unsteered_conf.csv")
+    assert (uc.logit_B - uc.stored_logit_B).abs().max() < 1e-3
+    vecs = torch.load(run / "vectors.pt")
+    evals = json.loads((run / "eval_items.json").read_text())["question_index"]
+    hid = torch.load(run / "paradigm_hiddens.pt")
+    assert all(hid[k].dtype == torch.bfloat16 for k in ("commit_dec", "conf_dec", "pa_dec", "commit_trace"))
+
+    # (a) cached alpha 0 rows of Steps 1-3 = the full pass
+    for step, base, col in (("step1", uc, "logit_B"), ("step2", uc, "logit_B"), ("step3", uf, "C")):
+        z = pd.concat(pd.read_csv(f) for f in (run / "paradigm").glob(f"{step}_*.csv"))
+        z = z[z.vector == "none"].merge(base[["question_index", col]], on="question_index", suffixes=("", "_full"))
+        assert len(z) == (len(evals) if step == "step1" else sum(
+            items_t1 > 0 for items_t1 in uc.set_index("question_index").loc[evals].trace_tokens)), (step, len(z))
+        d = (z[col] - z[col + "_full"]).abs().max()
+        assert d < 1e-4, (step, d)
+        print(f"(a) {step}: cached alpha 0 ({len(z)} items) vs full pass: max |{col} diff| {d:.1e}")
+
+    # (b) group selection: 3N window, cap, no top-up, sizes
+    import build_vector
+    import numpy as np
+    fake = pd.DataFrame(dict(question_index=range(40), C=np.linspace(1, 0, 40),
+                             final_answer=[1] * 20 + [2, 3, 4, 1] * 5))
+    hi, lo, sel = build_vector.paradigm_groups(fake, 10, 0.28)  # window 30, cap 2
+    assert sel["cap"] == 2 and sel["window"] == 30 and hi == [0, 1, 20, 21, 22, 24, 25, 26]  # window exhausted at 8
+    assert set(lo) <= set(range(10, 40)) - set(hi) and len(lo) <= 10 and not set(hi) & set(lo)
+    assert (sel["n_high"], sel["n_low"]) == (len(hi), len(lo)) and all(v <= 2 for v in sel["low_counts"].values())
+    assert vecs["n_high"] == len(vecs["high"]) and vecs["n_low"] == len(vecs["low"])
+    print(f"(b) groups on fake data: high {hi}, low {lo}, {sel}")
+
+    # (c) V_pa built and steered in Step 1
+    s1 = pd.concat(pd.read_csv(f) for f in (run / "paradigm").glob("step1_*.csv"))
+    assert "V_pa" in vecs and set(s1[s1.vector == "V_pa"].layer) == set(PARADIGM_TEST["step1_layers"])
+    assert len(s1[s1.vector == "V_pa"]) == len(evals) * len(PARADIGM_TEST["step1_layers"]) * len(sm.STEP1_ALPHAS)
+    print(f"(c) V_pa in vectors.pt and Step 1 ({(s1.vector == 'V_pa').sum()} rows)")
+    keep = [sm.single_id(tok, "A"), sm.single_id(tok, "B")]
+    items = {q: sm.paradigm_item(tok, src.loc[q]) for q in evals}
+    cond = lambda mode, a, L=24, v="V_trace", k=-1: dict(vector=v, layer=L, alpha=a, mode=mode, fifth=k)
+
+    # (1) alpha 0 through the cached path, every mode
+    for q in evals:
+        lps, _ = sm.steer_item(model, items[q]["commit"], [cond(m, 0) for m in ("trace", "both", "fifth")], vecs,
+                               keep, 0.05, 64)
+        d0 = sm.steer_item(model, items[q]["commit"], [cond("decision", 0)], vecs, keep, 0.05, 64)[0]
+        diff = max((lps[:, 1] - lps[:, 0] - src.loc[q].logprob_B + src.loc[q].logprob_A).abs().max(),
+                   float((d0[:, 1] - d0[:, 0] - src.loc[q].logprob_B + src.loc[q].logprob_A).abs().max()))
+        assert diff < 1e-3, (q, diff)
+    print(f"(1) alpha 0 via the prefix cache reproduces the stored logit_B on {len(evals)} items (< 1e-3)")
+
+    # (2) unembedding difference at the last captured layer
+    L = PARADIGM_TEST["cap"][-1]
+    W, gamma = model.lm_head.weight.detach(), model.model.norm.weight.detach()
+    u = gamma * (W[keep[1]] - W[keep[0]])
+    v2 = dict(vecs, unembed={L: u / u.norm()})
+    for q in evals:
+        lps, ns = sm.steer_item(model, items[q]["commit"], [cond("decision", a, L, "unembed") for a in (-4, -2, 0, 2, 4)],
+                                v2, keep, 0.05, 64)
+        lb = (lps[:, 1] - lps[:, 0]).tolist()
+        assert ns == [1] * 5 and all(b > a for a, b in zip(lb, lb[1:])), lb
+    print(f"(2) unembedding B - A at layer {L}, decision position: logit_B over alpha -4..4 on item {q}: "
+          f"{[round(x, 3) for x in lb]}")
+
+    # (3) where trace / fifth / both modes add, on both prompts
+    q = evals[0]
+    for kind in ("commit", "conf"):
+        pos = items[q][kind]
+        ids, T = pos["ids"], len(pos["ids"])
+        k_lp = keep if kind == "commit" else sm.class_ids(tok)
+        for c in (cond("trace", 8), cond("fifth", 8, k=2), cond("both", 8)):
+            w, n = sm.paradigm_weights(c, pos, vecs, 0, T)
+            seen = {}
+            cap = lambda tag, l: (l, lambda m, a, o: seen.update({(tag, l): sm.residual(o)[0].clone()}))
+            v = vecs["V_trace"][24][None]
+            with torch.no_grad():
+                with sm.hooked(model, [cap("base", 24), cap("base", 26)]):
+                    model(input_ids=ids[None], use_cache=False)
+                with sm.hooked(model, [(24, sm.weighted_hook(w[None], v)), cap("st", 24), cap("st", 26)]):
+                    ref = model(input_ids=ids[None], use_cache=False).logits[0, -1].log_softmax(-1)[k_lp]
+            changed = {l: ((seen["st", l] - seen["base", l]).abs().amax(-1) > 0).nonzero().flatten().tolist()
+                       for l in (24, 26)}
+            want = (list(range(pos["t0"], pos["t1"])) if c["mode"] != "fifth"
+                    else sm.fifths(pos["t0"], pos["t1"])[2].tolist()) + ([pos["dec"]] if c["mode"] == "both" else [])
+            assert changed[24] == want and n == len(want), (kind, c["mode"], changed[24], want)
+            assert min(changed[26]) == want[0], "downstream change before the first steered position"
+            got = sm.steer_item(model, pos, [c], vecs, k_lp, 0.05, 64)[0][0]
+            assert (got - ref).abs().max() < 1e-3, (kind, c["mode"], (got - ref).abs().max())
+        print(f"(3) {kind}: trace mode adds at exactly [{pos['t0']}, {pos['t1']}) of {T} (not the {T - pos['t1']} "
+              f"closing / decision tokens), fifth 2 at its fifth, both adds the decision position; cached = full")
+    out = analyze_steering.paradigm_report(run)
+    (run / "report.md").write_text("\n".join(out))
+    print(f"analyze_steering --paradigm: {len(out)} lines -> {run / 'report.md'}")
+    return run
+
+
+def test_readouts_fp32_head():
+    """On a float32 toy model the full-precision readout (fp32_logprobs of the last layer's residual) equals the
+    model's own log-probs."""
+    model = tiny_olmo3()[0].float()
+    ids = torch.randint(100, 5000, (30,), generator=torch.Generator().manual_seed(0))
+    w, v = torch.randn(3, 10, generator=torch.Generator().manual_seed(1)), torch.randn(3, 64)
+    cache, snap = sm.prefill(model, ids[:20].tolist())
+    lp32, std = sm.feed_weighted(model, cache, snap, ids[20:], 3, {4: (w, v)}, fp32=True)
+    diff = (lp32 - std).abs().max()
+    print(f"fp32 toy model: full-precision vs standard readout, max |log-prob diff| {diff:.1e}")
+    assert diff < 1e-5
+
+
+def test_answer_call_olmo():
+    """Real Olmo tokenizer, harness phases.csv and the paradigm run's eval items (read only): answer_items builds the
+    decision-stage Phase 1 ids, equal to probe_text's up to t1 (asserted inside), t1 the token holding the '>' of
+    </think>, for the 290 complete traces; the 10 truncated are left out."""
+    tok = AutoTokenizer.from_pretrained("allenai/Olmo-3.1-32B-Think")
+    res = Path(__file__).parent / "results"
+    evals = json.loads((res / "steer-Olmo-3.1-32B-Think-paradigm" / "eval_items.json").read_text())["question_index"]
+    harness = res / "olmo32b-popqa-think-rl31-main"
+    ans = sm.answer_items(tok, harness, evals)
+    h1 = pd.read_csv(harness / "phases.csv").query("phase == 1").set_index("question_index")
+    assert len(ans) == 290 and set(evals) - set(ans) == set(q for q in evals if h1.truncated[q]), len(ans)
+    for q, (pos, chosen) in ans.items():
+        assert ">" in tok.decode([int(pos["ids"][pos["t1"]])]) and pos["t1"] == len(pos["ids"]) - 1
+        assert chosen == h1.final_answer[q]
+    print(f"answer call on the real tokenizer: {len(ans)} items, decision-stage ids = probe_text ids, t1 holds '>'; "
+          f"{len(evals) - len(ans)} truncated excluded")
+
+
+def fake_readouts_inputs(model, tok, root, n_items, evals):
+    """Fake source run, harness run (Phase 1 = the source traces, item 1 truncated; "Okay, " first, as the real
+    traces, since the Olmo tokenizer merges "<think>The" across the prompt boundary) and vectors run (vectors.pt,
+    eval_items.json, unsteered full-pass csvs) for the readouts plan."""
+    from prompts import answer_prompt
+    fake_paradigm_source(model, tok, n_items, root / "source")
+    src = pd.read_csv(root / "source" / "paradigm.csv")
+    rows = [dict(phase=1, question_index=r.question_index, prompt=answer_prompt(
+        1, r.question, [r[f"choice_{k}_arranged"] for k in (1, 2, 3, 4)], None, "paper"), reasoning="Okay, " + r.trace + "\n",
+        generated_text="" if r.p1_truncated else str(r.p1_answer), truncated=r.p1_truncated, final_answer=r.p1_answer,
+        is_correct=r.is_correct) for _, r in src.iterrows()]
+    (root / "harness").mkdir()
+    pd.DataFrame(rows).to_csv(root / "harness" / "phases.csv", index=False)
+    (root / "harness" / "params.json").write_text(json.dumps(dict(
+        rendered_example=sm.render(tok, rows[0]["prompt"], "native", False))))
+    vr = root / "steer-Qwen3-0.6B-paradigm"
+    vr.mkdir()
+    H, g = model.config.hidden_size, torch.Generator().manual_seed(3)
+    unit = lambda: (lambda x: x / x.norm())(torch.randn(H, generator=g))
+    Ls = PARADIGM_TEST["step1_layers"]
+    vecs = {k: {L: unit() for L in Ls} for k in ("V_transfer", "V_conf", "random_0", "random_1", "random_2")}
+    torch.save(dict(vecs, scale_decision={L: 2.0 for L in Ls}, scale_trace={L: 1.0 for L in Ls}), vr / "vectors.pt")
+    (vr / "eval_items.json").write_text(json.dumps(dict(question_index=evals)))
+    src = src.set_index("question_index", drop=False)
+    keep = {"commit": [sm.single_id(tok, "A"), sm.single_id(tok, "B")], "conf": sm.class_ids(tok)}
+    out = {"commit": [], "conf": []}
+    for q in evals:
+        for kind, (_, text) in sm.paradigm_texts(tok, src.loc[q]).items():
+            if kind in out:
+                with torch.no_grad():
+                    lp = model(input_ids=torch.tensor([tok(text).input_ids])).logits[0, -1].log_softmax(-1)[keep[kind]]
+                out[kind].append(dict(question_index=q, **(sm.commit_readout if kind == "commit" else sm.conf_readout)(lp)))
+    for kind, rs in out.items():
+        pd.DataFrame(rs).to_csv(vr / f"paradigm_unsteered_{kind}.csv", index=False)
+    return vr
+
+
+def test_readouts(model):
+    """paradigm --plan readouts on a fake source (Qwen3-0.6B with the Olmo tokenizer, so the answer call has the
+    real token layout), Run A + B on 6 items, resume, refusal to write into the vectors run; (1) alpha 0 through the
+    cached path = a plain full forward in each call and mode (direct and in the written rows); (2) end mode changes
+    the steered layer's residual at t1 only (readout mode: dec only), cached = full; analyze_steering --readouts."""
+    import analyze_steering
+    tok = AutoTokenizer.from_pretrained("allenai/Olmo-3.1-32B-Think")
+    root, evals = Path(tempfile.mkdtemp()), [0, 1, 2, 3, 5, 7]
+    vr = fake_readouts_inputs(model, tok, root, 8, evals)
+    run = root / "steer-Qwen3-0.6B-readouts"
+    run.mkdir()
+    cfg = dict(PARADIGM_TEST, source=str(root / "source"), plan="readouts", vectors_run_dir=str(vr),
+               harness=str(root / "harness"), steps="A,B", kv_gb=0.05, max_rows=64, shard="")
+    try:
+        sm.run_paradigm(model, tok, vr, cfg)
+        raise RuntimeError("wrote into the vectors run")
+    except AssertionError as e:
+        assert "refusing" in str(e), e
+    t0 = time.time()
+    sm.run_paradigm(model, tok, run, cfg)
+    print(f"readouts plan, Run A + B on {len(evals)} items: {time.time() - t0:.0f}s")
+    files = {f: f.stat().st_mtime for f in (run / "readouts").glob("*.csv")}
+    assert len(files) == 2 * (3 + 3 + 3), sorted(f.name for f in files)  # chunk 2: 3 chunks per call, answer 5 items
+    sm.run_paradigm(model, tok, run, cfg)
+    assert {f: f.stat().st_mtime for f in (run / "readouts").glob("*.csv")} == files, "re-run rewrote finished files"
+    assert sorted(f.name for f in vr.iterdir()) == ["eval_items.json", "paradigm_unsteered_commit.csv",
+                                                     "paradigm_unsteered_conf.csv", "vectors.pt"]
+    df = pd.concat(pd.read_csv(f) for f in files)
+    assert set(df[df.call == "answer"].question_index) == set(evals) - {1}
+
+    src = pd.read_csv(root / "source" / "paradigm.csv",
+                      dtype={c: str for c in ["question", "trace"] + [f"choice_{k}_arranged" for k in (1, 2, 3, 4)]})
+    src = src.set_index("question_index", drop=False)
+    vecs = torch.load(vr / "vectors.pt")
+    ans = sm.answer_items(tok, root / "harness", evals)
+    digits = sm.digit_token_ids(tok)[:4]
+    spans = [sum(map(len, digits[:d])) for d in range(5)]
+    keep = {"commit": [sm.single_id(tok, "A"), sm.single_id(tok, "B")], "answer": sum(digits, []),
+            "verbal": sm.class_ids(tok)}
+    cond = lambda mode, a=0, v=sm.NONE, L=24: dict(vector=v, layer=L, alpha=a, mode=mode, fifth=-1)
+
+    # (1) alpha 0, cached path vs plain full forward, each call and mode
+    worst = 0.0
+    for q in evals:
+        item = sm.paradigm_item(tok, src.loc[q])
+        for call, pos in (("commit", item["commit"]), ("verbal", item["conf"]), ("answer", ans.get(q, (None,))[0])):
+            if pos is None:
+                continue
+            with torch.no_grad():
+                ref = model(input_ids=pos["ids"][None]).logits[0, -1].float().log_softmax(-1)[keep[call]]
+            for mode in ("end", "readout", "trace"):
+                lp, std, ns = sm.steer_item(model, pos, [cond(mode)], vecs, keep[call], 0.05, 64, fp32=True)
+                worst = max(worst, float((lp[0] - ref).abs().max()), float((std[0] - ref).abs().max()))
+                assert ns == [0]
+            chosen = ans[q][1] if call == "answer" else None
+            ro = sm.call_readout(call, torch.stack([ref[a:b].max() for a, b in zip(spans, spans[1:])])
+                                 if call == "answer" else ref, chosen)
+            col = {"commit": "logit_B", "verbal": "C", "answer": "M"}[call]
+            z = df[(df.call == call) & (df.vector == "none") & (df.question_index == q)]
+            assert set(z["mode"]) == ({"end", "readout", "trace"} if call == "verbal" else {"end", "trace"})
+            for c in (col, col + "_std"):
+                d = (z[c] - ro[col]).abs().max()
+                worst = max(worst, d)
+    print(f"(1) alpha 0 via the cached path (end / readout / trace, three calls, direct and written rows) vs full "
+          f"forward: max |diff| {worst:.1e}")
+    assert worst < 1e-4
+
+    # (2) end mode adds at t1 only; readout mode at dec only (verbal call, where they differ)
+    pos = sm.paradigm_item(tok, src.loc[evals[0]])["conf"]
+    ids, T = pos["ids"], len(pos["ids"])
+    assert pos["t1"] < pos["dec"]
+    for mode, want in (("end", [pos["t1"]]), ("readout", [pos["dec"]])):
+        c = cond(mode, 8, "V_transfer")
+        w, n = sm.paradigm_weights(c, pos, vecs, 0, T)
+        seen = {}
+        grab = lambda tag: (24, lambda m, a, o: seen.update({tag: sm.residual(o)[0].clone()}))
+        with torch.no_grad():
+            with sm.hooked(model, [grab("base")]):
+                model(input_ids=ids[None])
+            with sm.hooked(model, [(24, sm.weighted_hook(w[None], vecs["V_transfer"][24][None])), grab("st")]):
+                ref = model(input_ids=ids[None]).logits[0, -1].float().log_softmax(-1)[keep["verbal"]]
+        changed = ((seen["st"] - seen["base"]).abs().amax(-1) > 0).nonzero().flatten().tolist()
+        assert changed == want and n == 1, (mode, changed, want)
+        got = sm.steer_item(model, pos, [c], vecs, keep["verbal"], 0.05, 64, fp32=True)
+        assert max((got[0][0] - ref).abs().max(), (got[1][0] - ref).abs().max()) < 1e-4
+    print(f"(2) verbal call: end mode changes layer 24 at t1 = {pos['t1']} only, readout mode at dec = {pos['dec']} "
+          f"only (of {T}); cached = full forward")
+
+    main, sweep = analyze_steering.readouts_report(run, vr)
+    text = "\n".join(sweep)
+    for t in ("Check 1", "Check 2", "Table 1 (end)", "Table 1 (trace)", "Table 2", "Table 3", "Table 4", "P1 wrong",
+              "All 6 eval items"):
+        assert t in text, t
+    (run / "readouts_report.md").write_text(text)
+    print(f"analyze_steering --readouts: {len(main)} main lines, {len(sweep)} sweep lines -> {run / 'readouts_report.md'}")
+    return run
+
+
 if __name__ == "__main__":
     test_selection()
     test_answer_prefix()
@@ -507,9 +897,15 @@ if __name__ == "__main__":
     test_olmo_think_detection()
     test_olmo3_arch()
     test_decision_cache_olmo3()
+    test_paradigm_tokens_olmo()
+    test_feed_weighted_olmo3()
     model, tok = sm.load_model(MODEL, "cpu")
     test_alpha0_identity(model, tok)
     test_trace_mode(model, tok)
+    test_paradigm(model, tok)
+    test_readouts_fp32_head()
+    test_answer_call_olmo()
+    test_readouts(model)
     if "e2e" in sys.argv:
         run = test_e2e(model, tok)
         test_stages_gate(model, tok, run)

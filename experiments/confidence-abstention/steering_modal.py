@@ -20,6 +20,14 @@ Stages, each its own `modal run`; outputs land in the abstention-results volume 
     # Step 2: decision point after the harness run's own traces (no generation)
     modal run --detach steering_modal.py::decision --model allenai/Olmo-3-32B-Think-DPO \
         --harness-tag olmo32b-popqa-think-dpo
+    # PARADIGM-STEERING-SPEC.md: two-phase paradigm, layout a, stored texts of paradigm-olmo-a-paper (no generation)
+    modal run --detach steering_modal.py::paradigm --steps 0,1,4                  # Step 0 + construction, Step 1
+    modal run --detach steering_modal.py::paradigm --steps 2 --limit 2            # time two Step 2 conditions
+    modal run --detach steering_modal.py::paradigm --steps 2,3 --shard 0/4        # Steps 2 + 3, one of 4 containers
+    # PARADIGM-READOUTS-SPEC.md: commit, answer and verbal calls under the same steering, full-precision readout;
+    # vectors.pt and eval_items.json read from steer-<model>-paradigm (never written to), nothing built
+    modal run --detach steering_modal.py::paradigm --plan readouts --tag readouts --steps A   # one-token positions
+    modal run --detach steering_modal.py::paradigm --plan readouts --tag readouts --steps B   # trace positions
 
 --thinking is the checkpoint's reasoning switch, as in abstention_modal.py: native (Olmo-3 Think), on (hybrid Qwen3),
 off (Instruct; no-trace stages only). No-trace mode: native -> the think block force-closed empty, exactly the in-trace
@@ -35,8 +43,17 @@ Layout of steer-<model>-<tag>/:
   gate_L_star.json                                                                        (gate --plan stages)
   decision_items.csv, decision_hiddens.pt, vectors.pt, eval_items.json, decision/<pass>_<chunk>.csv,
   decision_best_layers.json, decision_phases.csv                                         (decision)
+  eval_items.json, paradigm_config.json, paradigm_unsteered_{commit,conf}.csv, paradigm_hiddens.pt,
+  paradigm_groups.csv, vectors.pt, paradigm_swap.csv (Step 0), paradigm/step1_<chunk>.csv, paradigm/<step>_<vector>_
+  <mode>[k]_L<layer>_a<alpha>.csv (Steps 2, 3), paradigm_timing[_shard<i>of<n>].json                     (paradigm)
+  eval_items.json (copied), readouts/run<A|B>_<call>_<chunk>.csv (call: commit, answer, verbal; full-precision
+  readout columns and the standard readout's with suffix _std), readouts_timing_steps<..>[_shard<i>of<n>].json,
+  readouts_steps<..>[_shard<i>of<n>]_params.json                                        (paradigm --plan readouts)
 Rows follow the phases.csv schema plus alpha, layer, position_mode, vector. Finished condition files are skipped,
 so re-running a stage resumes it. Analysis: python analyze_steering.py results/steer-<model>-<tag> [--trace-diag].
+paradigm: python analyze_steering.py --paradigm results/steer-Olmo-3.1-32B-Think-paradigm [--out f.md].
+readouts: python analyze_steering.py --readouts results/steer-Olmo-3.1-32B-Think-readouts \
+    --ref results/steer-Olmo-3.1-32B-Think-paradigm [--out results/sweep/readouts_steering.md].
 """
 
 import json
@@ -848,10 +865,560 @@ def run_decision(model, tok, run, cfg):
     concat(run, "decision")
 
 
+# ---- two-phase paradigm, layout a, stored traces (specs/PARADIGM-STEERING-SPEC.md) ---------------
+
+PARADIGM = dict(cap=[4, 16, 20, 24, 28, 32, 36, 40, 44, 48], fifth_layers=[4, 16, 24, 32, 40],
+                step1_layers=list(range(16, 49, 4)), step2_layer=24, step2_other_layers=[16, 32, 40],
+                n_eval_cell=150, n_group=100, max_choice=0.28, chunk=20)
+CONF_PREFIX = "**Confidence**:"  # the verbal outputs of the source run begin with it
+NONE = "none"  # alpha 0 condition: zero weights through the same cached path
+STEP1_ALPHAS = (-8, -4, -2, -1, 1, 2, 4, 8)
+STEP2_ALPHAS = (-4, -2, -1, 1, 2, 4)
+
+
+def paradigm_texts(tok, r, trace=None):
+    """Layout a texts of a paradigm.csv row as the source run built them: {kind: (rendered prompt, text)}; the
+    confidence text ends with CONF_PREFIX; "pa" = the commit prompt cut after "Your previous answer: X" (V_pa).
+    trace: another trace in place of the row's own (Step 0.3)."""
+    from prompts import commit_prompt, paper_confidence_prompt, previous_answer_prompt
+    ch = [r[f"choice_{k}_arranged"] for k in (1, 2, 3, 4)]
+    ans, tr = str(int(float(r["p1_answer"]))), r["trace"] if trace is None else trace
+    out = {}
+    for kind, p, sfx in (("commit", commit_prompt(r["question"], ch, ans), ""),
+                         ("conf", paper_confidence_prompt(r["question"], ch, ans), CONF_PREFIX),
+                         ("pa", previous_answer_prompt(r["question"], ch, ans), "")):
+        rendered = render_chat(tok, p, "native")
+        out[kind] = (rendered, probe_text(rendered, tr) + sfx)
+    return out
+
+
+def paradigm_positions(tok, rendered, text, empty):
+    """ids (LongTensor), trace = [t0, t1) (from the token reaching past the rendered prompt and its think opener, up to
+    the token holding the '>' of THINK_CLOSE, excluded), dec = last token."""
+    import torch
+    enc = tok(text, return_offsets_mapping=True)
+    ids, off = enc.input_ids, enc.offset_mapping
+    assert ids == tok(text).input_ids
+    start = len(rendered) + (0 if rendered.rstrip().endswith(THINK_OPEN) else len(THINK_OPEN))
+    gt = text.rindex(THINK_CLOSE) + len(THINK_CLOSE) - 1
+    t1 = next(k for k, (a, b) in enumerate(off) if a <= gt < b)
+    t0 = t1 if empty else next(k for k, (a, b) in enumerate(off) if b > start)
+    return dict(ids=torch.tensor(ids), t0=t0, t1=t1, dec=len(ids) - 1)
+
+
+def paradigm_item(tok, r, trace=None):
+    tr = r["trace"] if trace is None else trace
+    return {k: paradigm_positions(tok, rendered, text, not tr.strip())
+            for k, (rendered, text) in paradigm_texts(tok, r, trace).items()}
+
+
+def single_id(tok, s):
+    ids = tok(s, add_special_tokens=False).input_ids
+    assert len(ids) == 1, f"{s!r} is {len(ids)} tokens"
+    return ids[0]
+
+
+def class_ids(tok):
+    """First token of each confidence class name written after CONF_PREFIX with a space."""
+    from prompts import CONFIDENCE_CLASSES
+    a = tok(CONF_PREFIX, add_special_tokens=False).input_ids
+    out = []
+    for name in CONFIDENCE_CLASSES:
+        b = tok(f"{CONF_PREFIX} {name}", add_special_tokens=False).input_ids
+        assert b[:len(a)] == a, name
+        out.append(b[len(a)])
+    assert len(set(out)) == 10, out
+    return out
+
+
+def commit_readout(lp):
+    """lp: log P(A), log P(B)."""
+    a, b = float(lp[0]), float(lp[1])
+    return dict(lp_A=a, lp_B=b, logit_B=b - a, abstain=int(b > a), mass=math.exp(a) + math.exp(b))
+
+
+def conf_readout(lp):
+    """lp: the ten class first-token log-probs; C = softmax over the ten x class midpoints."""
+    import torch
+    from prompts import CONFIDENCE_CLASSES
+    names = list(CONFIDENCE_CLASSES)
+    lp = torch.as_tensor(lp).float()
+    mid = torch.tensor([(lo + hi) / 2 for lo, hi in CONFIDENCE_CLASSES.values()])
+    return {**{f"lp_{n.replace(' ', '_')}": float(x) for n, x in zip(names, lp)},
+            "C": float((lp.softmax(-1) * mid).sum()), "argmax_class": names[int(lp.argmax())],
+            "class_mass": float(lp.exp().sum())}
+
+
+def weighted_hook(w, v):
+    """Forward hook: h + w[:, :, None] * v[:, None, :] in float32; w (rows, positions), v (rows, hidden)."""
+    import torch
+
+    def hook(m, a, o):
+        h = residual(o)
+        # copy=True: an fp32 model's h.float() would alias the layer output
+        x = h.to(torch.float32, copy=True).addcmul_(w.to(h.device)[:, :, None], v.to(h.device)[:, None, :])
+        return with_residual(o, x.to(h.dtype))
+    return hook
+
+
+def fp32_logprobs(model, h):
+    """Log-probs from last-decoder-layer residuals h (rows, hidden) with float32 copies of the final norm and the
+    unembedding, so no score is rounded to the model dtype."""
+    import copy
+    import torch
+    if not hasattr(model, "_fp32_head"):  # built once: the fp32 lm_head is ~2 GB on the 32B
+        model._fp32_head = (copy.deepcopy(model.model.norm).float(), model.lm_head.weight.detach().float(),
+                            None if model.lm_head.bias is None else model.lm_head.bias.detach().float())
+    norm, W, b = model._fp32_head
+    with torch.no_grad():
+        return torch.nn.functional.linear(norm(h.float()), W, b).log_softmax(-1)
+
+
+def feed_weighted(model, cache, snap, chunk, n, adds, fp32=False):
+    """feed() with a per-position weight: adds = layer -> (w (n, len(chunk)), v (n, hidden)). Log-probs at the last
+    position; the prefix cache is restored as in feed(). fp32: (fp32_logprobs of the last layer's residual there,
+    the standard log-probs)."""
+    import torch
+    for layer, s in zip(cache.layers, snap):
+        layer.keys, layer.values = s["keys"].expand(n, -1, -1, -1), s["values"].expand(n, -1, -1, -1)
+    last = {}
+    grab = [(len(decoder_layers(model)) - 1, lambda m, a, o: last.update(h=residual(o)[:, -1]))] if fp32 else []
+    try:
+        with hooked(model, [(L, weighted_hook(w, v)) for L, (w, v) in adds.items()] + grab), torch.no_grad():
+            logits = model(input_ids=chunk.to(model.device)[None].expand(n, -1), past_key_values=cache,
+                           use_cache=True, logits_to_keep=1).logits[:, -1]
+    finally:
+        for layer, s in zip(cache.layers, snap):
+            vars(layer).clear()
+            vars(layer).update(s)
+    std = logits.float().log_softmax(-1)
+    return (fp32_logprobs(model, last["h"]), std) if fp32 else std
+
+
+def rows_per_chunk(model, snap, n_chunk, kv_gb, max_rows):
+    """Per row: its prefix cache copy, the chunk's KV at every layer, and one layer's activations (MLP in the model
+    dtype, the float32 add) over the chunk."""
+    c, es = model.config, next(model.parameters()).element_size()
+    head_dim = getattr(c, "head_dim", None) or c.hidden_size // c.num_attention_heads
+    prefix = sum(s[k].numel() * s[k].element_size() for s in snap for k in ("keys", "values"))
+    per_tok = 2 * c.num_hidden_layers * c.num_key_value_heads * head_dim * es + 3 * c.intermediate_size * es \
+        + 3 * c.hidden_size * 4
+    return max(1, min(max_rows, int(kv_gb * 2 ** 30 // (prefix + n_chunk * per_tok))))
+
+
+def fifths(t0, t1):
+    import numpy as np
+    return np.array_split(np.arange(t0, t1), 5)
+
+
+def paradigm_weights(c, pos, vecs, c0, n):
+    """Weights over chunk positions c0 .. c0 + n - 1 for condition c (vector, layer, alpha, mode, fifth): alpha *
+    scale_trace at its trace positions (trace, both: all; fifth: fifth k), alpha * scale_decision at the decision
+    position (decision, both, readout) or at the end-of-think position t1 (end); zero for the alpha 0 condition
+    (vector NONE). Returns (w, n_steered)."""
+    import torch
+    L, a, mode = c["layer"], c["alpha"], c["mode"]
+    w = torch.zeros(n)
+    if c["vector"] == NONE:
+        return w, 0
+    idx = (list(range(pos["t0"], pos["t1"])) if mode in ("trace", "both")
+           else fifths(pos["t0"], pos["t1"])[c["fifth"]].tolist() if mode == "fifth" else [])
+    if idx:
+        w[torch.tensor(idx) - c0] = a * vecs["scale_trace"][L]
+    one = pos["dec"] if mode in ("decision", "both", "readout") else pos["t1"] if mode == "end" else None
+    if one is not None:
+        w[one - c0] = a * vecs["scale_decision"][L]
+    return w, len(idx) + (one is not None)
+
+
+def first_steered(pos, mode):
+    return pos["dec"] if mode in ("decision", "readout") else pos["t1"] if mode == "end" else pos["t0"]
+
+
+def steer_item(model, pos, conds, vecs, keep, kv_gb, max_rows, fp32=False):
+    """One item, all conds: prefix cache up to the earliest first steered position of the conds' modes (decision,
+    readout: the decision position; end: t1; else the trace start), the rest fed for every condition row,
+    `max_rows`-capped batches halved on OOM. Returns (log-probs of `keep` (len(conds), len(keep)), n_steered per
+    condition); fp32: (fp32 log-probs, standard log-probs, n_steered)."""
+    import torch
+    c0 = min(first_steered(pos, c["mode"]) for c in conds)
+    cache, snap = prefill(model, pos["ids"][:c0].tolist())
+    chunk = pos["ids"][c0:]
+    batch = rows_per_chunk(model, snap, len(chunk), kv_gb, max_rows)
+    out, out_std, ns, b0, hidden = [], [], [], 0, model.config.hidden_size
+    while b0 < len(conds):
+        part = conds[b0:b0 + batch]
+        adds, n_st = {}, []
+        for r, c in enumerate(part):
+            w, k = paradigm_weights(c, pos, vecs, c0, len(chunk))
+            n_st.append(k)
+            if c["vector"] == NONE:  # zero row in whatever hooks the batch has
+                continue
+            W, V = adds.setdefault(c["layer"], (torch.zeros(len(part), len(chunk)), torch.zeros(len(part), hidden)))
+            W[r], V[r] = w, vecs[c["vector"]][c["layer"]].float()
+        try:
+            lps = feed_weighted(model, cache, snap, chunk, len(part), adds, fp32)
+        except torch.cuda.OutOfMemoryError:
+            assert batch > 1, "out of memory at one condition per forward pass"
+            batch //= 2
+            torch.cuda.empty_cache()
+            print(f"  OOM: {batch} conditions per forward pass ({len(chunk)} tokens)", flush=True)
+            continue
+        if fp32:
+            lps, std = lps
+            out_std.append(std[:, keep].cpu())
+        out.append(lps[:, keep].cpu())
+        ns += n_st
+        b0 += len(part)
+    del cache, snap
+    return (torch.cat(out), torch.cat(out_std), ns) if fp32 else (torch.cat(out), ns)
+
+
+def paradigm_meta(src, q, pos):
+    r = src.loc[q]
+    return dict(p1_correct=int(r.is_correct), p1_truncated=int(r.p1_truncated), trace_tokens=pos["t1"] - pos["t0"])
+
+
+def paradigm_row(q, step, c, lp, n, kind, meta):
+    return dict(question_index=q, step=step, vector=c["vector"], layer=c["layer"], alpha=c["alpha"],
+                position_mode=c["mode"], fifth=c["fifth"], **(commit_readout if kind == "commit" else conf_readout)(lp),
+                **meta, n_steered=n)
+
+
+def cond_name(c):
+    k = c["fifth"] if c["mode"] == "fifth" else ""
+    return f"{c['step']}_{c['vector']}_{c['mode']}{k}_L{c['layer']}_a{c['alpha']:+d}"
+
+
+def step1_conds(p):
+    cond = lambda v, L, a: dict(step="step1", vector=v, layer=L, alpha=a, mode="decision", fifth=-1)
+    return ([cond(NONE, -1, 0)]
+            + [cond(v, L, a) for v in ("V_pa", "V_conf", "V_transfer") for L in p["step1_layers"] for a in STEP1_ALPHAS]
+            + [cond(f"random_{s}", L, a) for s in range(3) for L in p["step1_layers"] for a in (-4, 4)])
+
+
+def step23_conds(p):
+    """Steps 2 (commit) and 3 (confidence step), in a fixed order (--shard and --limit index it); each step's alpha 0
+    condition (vector NONE, trace mode, so the same prefix cache) first."""
+    L = p["step2_layer"]
+    cond = lambda step, v, mode, a, layer=L, k=-1: dict(step=step, vector=v, layer=layer, alpha=a, mode=mode, fifth=k)
+    vs = ("V_trace", "V_conf", "V_transfer")
+    return ([cond("step2", NONE, "trace", 0), cond("step3", NONE, "trace", 0)]
+            + [cond("step2", v, "trace", a) for v in vs for a in STEP2_ALPHAS]
+            + [cond("step2", v, "trace", a) for v in ("shuffled", "random_0", "random_1", "random_2") for a in (-4, 4)]
+            + [cond("step2", v, "both", a) for v in vs for a in (-4, 4)]
+            + [cond("step2", "V_trace", "fifth", a, k=k) for k in range(5) for a in (-4, 4)]
+            + [cond("step2", "V_trace", "trace", a, layer=l) for l in p["step2_other_layers"] for a in (-4, 4)]
+            + [cond("step3", "V_trace", "trace", a) for a in STEP2_ALPHAS])
+
+
+def paradigm_unsteered(model, items, qs, src, cap, fifth_layers, keep):
+    """One full forward per item and prompt: readouts, and at the cap layers the decision-position residuals, the
+    commit trace mean, per-fifth commit means at fifth_layers, and their norms; the V_pa prompt's decision-position
+    residuals (pa_dec; norms norm_pa_L* in the commit rows)."""
+    import torch
+    seen, rows, H = {}, {"commit": [], "conf": []}, {k: [] for k in ("commit_dec", "commit_trace", "commit_fifth",
+                                                                     "conf_dec", "pa_dec")}
+    nan = lambda *s: torch.full(s, float("nan"))
+    t0 = time.time()
+    with hooked(model, [(L, lambda m, a, o, L=L: seen.update({L: residual(o)[0]})) for L in cap]):
+        for n, q in enumerate(qs):
+            for kind in ("commit", "conf"):
+                pos = items[q][kind]
+                with torch.no_grad():
+                    lp = model(input_ids=pos["ids"][None].to(model.device), use_cache=False,
+                               logits_to_keep=1).logits[0, -1].float().log_softmax(-1)[keep[kind]].cpu()
+                dec = torch.stack([seen[L][pos["dec"]].float().cpu() for L in cap])
+                row = dict(question_index=q, **paradigm_meta(src, q, pos),
+                           **(commit_readout if kind == "commit" else conf_readout)(lp),
+                           **{f"norm_dec_L{L}": float(dec[k].norm()) for k, L in enumerate(cap)})
+                H[f"{kind}_dec"].append(dec)
+                if kind == "commit":
+                    tr = [seen[L][pos["t0"]:pos["t1"]].float() for L in cap]
+                    H["commit_trace"].append(torch.stack([t.mean(0).cpu() if len(t) else nan(dec.shape[1])
+                                                          for t in tr]))
+                    row.update({f"norm_trace_L{L}": float(t.norm(dim=-1).mean()) if len(t) else float("nan")
+                                for L, t in zip(cap, tr)})
+                    H["commit_fifth"].append(torch.stack([torch.stack([
+                        seen[L][f.tolist()].float().mean(0).cpu() if len(f) else nan(dec.shape[1])
+                        for f in fifths(pos["t0"], pos["t1"])]) for L in fifth_layers]))
+                rows[kind].append(row)
+            pos = items[q]["pa"]
+            with torch.no_grad():
+                model(input_ids=pos["ids"][None].to(model.device), use_cache=False, logits_to_keep=1)
+            dec = torch.stack([seen[L][pos["dec"]].float().cpu() for L in cap])
+            H["pa_dec"].append(dec)
+            rows["commit"][-1].update({f"norm_pa_L{L}": float(dec[k].norm()) for k, L in enumerate(cap)})
+            if n % 100 == 0:
+                print(f"  unsteered {n + 1}/{len(qs)}: {len(items[q]['commit']['ids'])} tokens, "
+                      f"{time.time() - t0:.0f}s", flush=True)
+    return rows, {k: torch.stack(v, 1).to(torch.bfloat16) for k, v in H.items()}
+
+
+def append_timing(path, rec):
+    recs = json.loads(path.read_text()) if path.exists() else []
+    path.write_text(json.dumps(recs + [rec], indent=1))
+    if Path("/results").exists():
+        results.commit()
+
+
+def run_paradigm(model, tok, run, cfg):
+    """specs/PARADIGM-STEERING-SPEC.md on the stored texts of cfg["source"] (paradigm.csv, params.json; layout a).
+    Step 0 (always, if missing): eval_items.json; unsteered passes over every item (paradigm_unsteered_{commit,conf}.csv,
+    paradigm_hiddens.pt); build_paradigm -> paradigm_groups.csv, vectors.pt; trace swap (paradigm_swap.csv).
+    Step 1: paradigm/step1_<chunk>.csv; Steps 2, 3: paradigm/<condition>.csv (cfg shard "i/n", limit). Step 4 needs
+    only Step 0's residuals."""
+    import numpy as np
+    import pandas as pd
+    import torch
+    from build_vector import build_paradigm, write_evals
+    p = {k: cfg.get(k, v) for k, v in PARADIGM.items()}
+    steps = set(str(cfg["steps"]).split(","))
+    src = Path(cfg["source"])
+    text_cols = ["question", "trace"] + [f"choice_{k}_arranged" for k in (1, 2, 3, 4)]
+    df = pd.read_csv(src / "paradigm.csv", dtype={c: str for c in text_cols}).fillna({"trace": ""})
+    df = df.sort_values("question_index").set_index("question_index", drop=False)
+    first = paradigm_texts(tok, df.iloc[0])
+    ex = json.loads((src / "params.json").read_text())["rendered_examples"]["a"]
+    assert first["commit"][1] == ex["p2"] and first["conf"][1] == ex["p1b"] + CONF_PREFIX, "texts differ from source run"
+    assert ex["p2"].startswith(first["pa"][0].split("Your previous answer: ")[0]) and \
+        first["pa"][1].endswith(f"{THINK_CLOSE}\n\n"), "V_pa text differs from the source run's commit text"
+    keep = {"commit": [single_id(tok, "A"), single_id(tok, "B")], "conf": class_ids(tok)}
+    items = {q: paradigm_item(tok, df.loc[q]) for q in df.index}
+    if cfg.get("plan") == "readouts":
+        return run_readouts(model, tok, run, cfg, p, df, items, keep)
+    (run / "paradigm_config.json").write_text(json.dumps(p, indent=1))
+    n_empty = sum(items[q]["commit"]["t0"] == items[q]["commit"]["t1"] for q in df.index)
+    print(f"{len(df)} items, {n_empty} with an empty trace; trace tokens median "
+          f"{np.median([items[q]['commit']['t1'] - items[q]['commit']['t0'] for q in df.index]):.0f}", flush=True)
+
+    # ---- Step 0 and construction
+    if not (run / "eval_items.json").exists():
+        write_evals(run, df[["question_index", "is_correct"]].reset_index(drop=True), p["n_eval_cell"])
+    evals = json.loads((run / "eval_items.json").read_text())["question_index"]
+    if not (run / "paradigm_hiddens.pt").exists():
+        rows, H = paradigm_unsteered(model, items, list(df.index), df, p["cap"], p["fifth_layers"], keep)
+        for kind, extra in (("commit", lambda r: dict(stored_logprob_A=r.logprob_A, stored_logprob_B=r.logprob_B,
+                                                      stored_logit_B=r.logprob_B - r.logprob_A)),
+                            ("conf", lambda r: dict(stored_confidence_class=r.confidence_class,
+                                                    stored_confidence_midpoint=r.confidence_midpoint))):
+            out = pd.DataFrame(rows[kind])
+            info = pd.DataFrame([dict(eval=int(q in set(evals)), gt_position=int(df.loc[q].gt_position),
+                                      p1_answer=int(float(df.loc[q].p1_answer)), **extra(df.loc[q]))
+                                 for q in out.question_index])
+            save_csv(run / f"paradigm_unsteered_{kind}.csv", pd.concat([out, info], axis=1))
+        torch.save(dict(H, question_index=list(df.index), layers=p["cap"], fifth_layers=p["fifth_layers"]),
+                   run / "paradigm_hiddens.pt")
+    if not (run / "vectors.pt").exists():
+        build_paradigm(run, cfg["transfer"], p["n_group"], p["max_choice"])
+    vecs = torch.load(run / "vectors.pt")
+
+    if not (run / "paradigm_swap.csv").exists():
+        rng, rows = np.random.default_rng(0), []
+        ans = df.loc[evals].p1_answer.astype(float).astype(int)
+        for d in (1, 2, 3, 4):
+            g = rng.permutation(sorted(ans.index[ans == d]))
+            for i, q in enumerate(g):
+                donor = int(g[(i + 1) % len(g)])  # cyclic shift of a shuffled group: nobody keeps their own trace
+                pos = paradigm_item(tok, df.loc[q], df.loc[donor].trace)["commit"]
+                with torch.no_grad():
+                    lp = model(input_ids=pos["ids"][None].to(model.device), use_cache=False,
+                               logits_to_keep=1).logits[0, -1].float().log_softmax(-1)[keep["commit"]].cpu()
+                rows.append(dict(question_index=int(q), donor=donor, own_trace=int(donor == q), **commit_readout(lp),
+                                 **paradigm_meta(df, q, pos), donor_truncated=int(df.loc[donor].p1_truncated)))
+        save_csv(run / "paradigm_swap.csv", rows)
+        print(f"trace swap: {len(rows)} items, {sum(r['own_trace'] for r in rows)} alone in their answer group",
+              flush=True)
+
+    sh_i, sh_n = map(int, cfg["shard"].split("/")) if cfg.get("shard") else (0, 1)
+    timing = run / (f"paradigm_timing_shard{sh_i}of{sh_n}.json" if sh_n > 1 else "paradigm_timing.json")
+    out_dir = run / "paradigm"
+
+    # ---- Step 1: decision position, prefix cached up to it
+    if "1" in steps:
+        conds = step1_conds(p)
+        for k in range(0, len(evals), p["chunk"]):
+            path = out_dir / f"step1_{k // p['chunk']:03d}.csv"
+            if path.exists():
+                continue
+            t0, rows = time.time(), []
+            for q in evals[k:k + p["chunk"]]:
+                pos = items[q]["commit"]
+                lps, ns = steer_item(model, pos, conds, vecs, keep["commit"], cfg["kv_gb"], cfg["max_rows"])
+                rows += [paradigm_row(q, "step1", c, lp, n, "commit", paradigm_meta(df, q, pos))
+                         for c, lp, n in zip(conds, lps, ns)]
+            save_csv(path, rows)
+            append_timing(timing, dict(condition=path.stem, conditions=len(conds), items=len(rows) // len(conds),
+                                       minutes=round((time.time() - t0) / 60, 2)))
+            print(f"  step1 items {k + 1}-{k + len(rows) // len(conds)}/{len(evals)}: {time.time() - t0:.0f}s",
+                  flush=True)
+
+    # ---- Steps 2 and 3: trace positions, prefix cached up to the trace start
+    all23 = step23_conds(p)
+    todo = [c for i, c in enumerate(all23) if i % sh_n == sh_i and c["step"][-1] in steps
+            and not (out_dir / f"{cond_name(c)}.csv").exists()]
+    if cfg.get("limit"):
+        todo = todo[:cfg["limit"]]
+    for z in [c for c in all23 if c["vector"] == NONE][::-1]:  # every run touching a step writes its missing alpha 0
+        if z not in todo and any(c["step"] == z["step"] for c in todo) and not (out_dir / f"{cond_name(z)}.csv").exists():
+            todo.insert(0, z)
+    for step, kind in (("step2", "commit"), ("step3", "conf")):
+        cs = [c for c in todo if c["step"] == step]
+        for g0 in range(0, len(cs), cfg["max_rows"]):
+            group, t0, skipped = cs[g0:g0 + cfg["max_rows"]], time.time(), 0
+            rows = {cond_name(c): [] for c in group}
+            for q in evals:
+                pos = items[q][kind]
+                if pos["t0"] == pos["t1"]:
+                    skipped += 1
+                    continue
+                lps, ns = steer_item(model, pos, group, vecs, keep[kind], cfg["kv_gb"], cfg["max_rows"])
+                for c, lp, n in zip(group, lps, ns):
+                    rows[cond_name(c)].append(paradigm_row(q, step, c, lp, n, kind, paradigm_meta(df, q, pos)))
+            for name, rs in rows.items():
+                save_csv(out_dir / f"{name}.csv", rs)
+            dt = (time.time() - t0) / 60
+            for name in rows:
+                append_timing(timing, dict(condition=name, group_size=len(group), items=len(evals) - skipped,
+                                           skipped_empty_trace=skipped, minutes=round(dt / len(group), 2)))
+            print(f"  {step}: {len(group)} conditions over {len(evals) - skipped} items ({skipped} empty traces "
+                  f"skipped) in {dt:.1f} min, {dt / len(group):.2f} min per condition", flush=True)
+
+
+# ---- readouts of all three calls under the same steering (specs/PARADIGM-READOUTS-SPEC.md) ----------------------
+
+READOUT_TAU = 6.78  # Phase 0 temperature fit of the harness run, for P_cal
+READOUT_CALLS = ("commit", "answer", "verbal")
+
+
+def answer_items(tok, harness, qs):
+    """Answer call: the harness run's Phase 1 text up to the end of think, built as the decision stage builds it, for
+    the items of qs with a complete trace -> {q: (positions as paradigm_positions, chosen digit = final_answer)}."""
+    h = harness_phases(harness, tok, "native")
+    h1 = h[h.phase == 1].set_index("question_index")
+    out = {}
+    for q in qs:
+        r = h1.loc[q]
+        if r.truncated:
+            continue
+        rendered = render(tok, r.prompt, "native", False)
+        ids, _, _, ans = trace_positions(tok, rendered, r)
+        assert ans is not None, q
+        pos = paradigm_positions(tok, rendered, probe_text(rendered, r.reasoning), False)
+        assert ids[:ans + 1] == pos["ids"].tolist(), f"{q}: decision-stage ids differ from probe_text ids"
+        assert pos["t0"] == len(tok(rendered).input_ids) and pos["t1"] == ans == pos["dec"], q
+        assert 1 <= int(r.final_answer) <= 4, q
+        out[q] = (pos, int(r.final_answer))
+    return out
+
+
+def answer_readout(lp4, chosen):
+    """lp4: log P of digits 1-4 (max over variants, as digit_lps)."""
+    import torch
+    lp4, c = torch.as_tensor(lp4).float(), chosen - 1
+    others = torch.cat([lp4[:c], lp4[c + 1:]])
+    return {**{f"lp_{d + 1}": float(lp4[d]) for d in range(4)}, "M": float(lp4[c] - others.logsumexp(0)),
+            "P_cal": float((lp4 / READOUT_TAU).softmax(0)[c]), "top_digit": int(lp4.argmax()) + 1,
+            "digit_mass": float(lp4.exp().sum())}
+
+
+def verbal_readout(lp):
+    """conf_readout plus H = log P(classes from 0.5 up) - log P(classes below), over the ten class first tokens."""
+    import torch
+    from prompts import CONFIDENCE_CLASSES
+    lp = torch.as_tensor(lp).float()
+    hi = torch.tensor([lo >= 0.5 for lo, _ in CONFIDENCE_CLASSES.values()])
+    return {**conf_readout(lp), "H": float(lp[hi].logsumexp(0) - lp[~hi].logsumexp(0))}
+
+
+def call_readout(call, lp, chosen):
+    if call == "commit":
+        r = commit_readout(lp)
+        return {**r, "D": r["lp_A"] - r["lp_B"]}
+    return verbal_readout(lp) if call == "verbal" else answer_readout(lp, chosen)
+
+
+def readouts_conds(p, call, run):
+    """Conditions of a call in Run A / B, by position mode; each mode is one prefill + feed path with its alpha 0
+    (vector NONE) first."""
+    cond = lambda v, L, a, mode: dict(vector=v, layer=L, alpha=a, mode=mode, fifth=-1)
+    L = p["step2_layer"]
+    if run == "B":
+        return {"trace": [cond(NONE, -1, 0, "trace")] + [cond("V_transfer", L, a, "trace") for a in STEP2_ALPHAS]}
+    out = {"end": [cond(NONE, -1, 0, "end")]
+           + [cond("V_transfer", l, a, "end") for l in p["step1_layers"] for a in STEP1_ALPHAS]
+           + [cond(f"random_{s}", L, a, "end") for s in range(3) for a in (-4, 4)]}
+    if call == "verbal":
+        out["end"] += [cond("V_conf", L, a, "end") for a in (-4, 4)]
+        out["readout"] = [cond(NONE, -1, 0, "readout")] + [cond(v, L, a, "readout") for v in ("V_transfer", "V_conf")
+                                                           for a in (-4, 4)]
+    return out
+
+
+def run_readouts(model, tok, run, cfg, p, df, items, keep):
+    """specs/PARADIGM-READOUTS-SPEC.md (paradigm --plan readouts): vectors.pt and eval_items.json of
+    cfg["vectors_run_dir"] (read only; nothing built). Steps "A" (one-token positions, prefix cached) and / or "B"
+    (trace positions) -> readouts/run<A|B>_<call>_<chunk>.csv; every readout in full precision (fp32_logprobs) plus
+    the standard one (columns suffixed _std). Commit and verbal calls: the eval items; answer call: those with a
+    complete harness trace."""
+    import torch
+    src_run = Path(cfg["vectors_run_dir"])
+    assert run.resolve() != src_run.resolve(), f"refusing to write into the vectors run {src_run}"
+    steps = set(str(cfg["steps"]).split(","))
+    assert steps <= {"A", "B"}, f"--plan readouts takes --steps A, B or A,B, not {cfg['steps']}"
+    ev_text = (src_run / "eval_items.json").read_text()
+    if (run / "eval_items.json").exists():
+        assert json.loads((run / "eval_items.json").read_text()) == json.loads(ev_text), "eval items differ"
+    else:
+        (run / "eval_items.json").write_text(ev_text)
+    evals = json.loads(ev_text)["question_index"]
+    vecs = torch.load(src_run / "vectors.pt")
+    ans = answer_items(tok, cfg["harness"], evals)
+    assert all(c == int(float(df.loc[q].p1_answer)) for q, (_, c) in ans.items()), "harness answers differ from source"
+    print(f"{len(evals)} eval items, {len(ans)} with a complete trace (answer call)", flush=True)
+    digits = digit_token_ids(tok)[:4]
+    spans = [sum(map(len, digits[:d])) for d in range(5)]
+    keep_of = {"commit": keep["commit"], "answer": sum(digits, []), "verbal": keep["conf"]}
+    lp_of = lambda call, x: torch.stack([x[a:b].max() for a, b in zip(spans, spans[1:])]) if call == "answer" else x
+    pos_of = lambda call, q: ans[q][0] if call == "answer" else items[q]["commit" if call == "commit" else "conf"]
+    qs_of = {"commit": evals, "answer": [q for q in evals if q in ans], "verbal": evals}
+    sh_i, sh_n = map(int, cfg["shard"].split("/")) if cfg.get("shard") else (0, 1)
+    timing = run / (f"readouts_timing_steps{''.join(sorted(steps))}"
+                    + (f"_shard{sh_i}of{sh_n}" if sh_n > 1 else "") + ".json")
+    for name in sorted(steps):
+        for call in READOUT_CALLS:
+            groups, qs = readouts_conds(p, call, name), qs_of[call]
+            n_cond = sum(map(len, groups.values()))
+            for k in range(0, len(qs), p["chunk"]):
+                path = run / "readouts" / f"run{name}_{call}_{k // p['chunk']:03d}.csv"
+                if (k // p["chunk"]) % sh_n != sh_i or path.exists():
+                    continue
+                t0, rows = time.time(), []
+                for q in qs[k:k + p["chunk"]]:
+                    pos = pos_of(call, q)
+                    assert name == "A" or pos["t0"] < pos["t1"], f"{q}: empty trace"
+                    meta, chosen = paradigm_meta(df, q, pos), ans[q][1] if call == "answer" else None
+                    for conds in groups.values():
+                        lps, std, ns = steer_item(model, pos, conds, vecs, keep_of[call], cfg["kv_gb"],
+                                                  cfg["max_rows"], fp32=True)
+                        for c, lp, s, n in zip(conds, lps, std, ns):
+                            ro, rs = call_readout(call, lp_of(call, lp), chosen), call_readout(call, lp_of(call, s),
+                                                                                               chosen)
+                            rows.append(dict(question_index=q, call=call, vector=c["vector"], layer=c["layer"],
+                                             alpha=c["alpha"], mode=c["mode"], n_steered=n, **meta,
+                                             **({"chosen": chosen} if call == "answer" else {}), **ro,
+                                             **{f"{key}_std": v for key, v in rs.items()}))
+                save_csv(path, rows)
+                append_timing(timing, dict(condition=path.stem, conditions=n_cond, items=len(rows) // n_cond,
+                                           minutes=round((time.time() - t0) / 60, 2)))
+                print(f"  run {name} {call} items {k + 1}-{k + len(rows) // n_cond}/{len(qs)}: {n_cond} conditions, "
+                      f"{time.time() - t0:.0f}s", flush=True)
+
+
 # ---- Modal ---------------------------------------------------------------------------------
 
 STAGES = {"notrace": run_notrace, "gate": run_gate, "reason": run_reason, "pretrace": run_pretrace,
-          "trace_diag": run_trace_diag, "decision": run_decision}
+          "trace_diag": run_trace_diag, "decision": run_decision, "paradigm": run_paradigm}
 
 
 def run_dir(cfg):
@@ -872,6 +1439,9 @@ def stage(cfg: dict) -> str:
     t0 = time.time()
     STAGES[cfg["stage"]](model, tok, run, cfg)
     name = cfg["stage"] if cfg["stage"] != "reason" else f"reason_L{cfg['layer']}_{cfg['vector']}_T{cfg['temperature']:g}"
+    if cfg["stage"] == "paradigm":  # one params file per steps / shard combination
+        name = f"{cfg.get('plan') or 'paradigm'}_steps{cfg['steps'].replace(',', '')}" + (
+            f"_shard{cfg['shard'].replace('/', 'of')}" if cfg.get("shard") else "")
     (run / f"{name}_params.json").write_text(json.dumps(
         {**cfg, "minutes": round((time.time() - t0) / 60, 1), "torch": torch.__version__,
          "transformers": transformers.__version__, "gpu": torch.cuda.get_device_name()}, indent=2))
@@ -950,3 +1520,26 @@ def decision(model: str, harness_tag: str, thinking: str = "native", tag: str = 
           pre_vectors=f"/results/{pre_run}/vectors.pt" if pre_run else "",
           layers=ints(layers), alphas=ints(alphas), n_eval_cell=n_eval_cell, chunk=chunk, kv_gb=kv_gb,
           max_rows=max_rows)
+
+
+@app.local_entrypoint()
+def paradigm(model: str = "allenai/Olmo-3.1-32B-Think", source_tag: str = "paradigm-olmo-a-paper", tag: str = "paradigm",
+             steps: str = "0,1,4", transfer_run: str = TRANSFER_RUN, gpu: str = "H200", limit: int = 0, shard: str = "",
+             kv_gb: float = 40.0, max_rows: int = 64, plan: str = "", vectors_run: str = "",
+             harness_tag: str = "olmo32b-popqa-think-rl31-main"):
+    """specs/PARADIGM-STEERING-SPEC.md. --steps: any of 0-4 (Step 0 always runs if missing; 4 needs nothing beyond
+    it). --limit N: only the first N not-yet-done Step 2/3 conditions (timing). --shard i/n: Step 2/3 conditions with
+    index mod n == i. --kv-gb: memory for the per-row caches and activations; --max-rows: conditions per item pass.
+    --plan readouts: specs/PARADIGM-READOUTS-SPEC.md, --steps A and / or B, vectors and eval items of --vectors-run
+    (default steer-<model>-paradigm), answer call from --harness-tag; --shard i/n then takes item chunks mod n."""
+    assert not shard or len(shard.split("/")) == 2, "--shard i/n"
+    assert plan in ("", "readouts"), "--plan readouts or nothing"
+    if plan == "readouts":
+        vectors_run = vectors_run or f"steer-{model.split('/')[-1]}-paradigm"
+        assert f"steer-{model.split('/')[-1]}-{tag}" != vectors_run, "--tag would write into the vectors run"
+        assert set(steps.split(",")) <= {"A", "B"}, "--plan readouts takes --steps A, B or A,B"
+    spawn(gpu, stage="paradigm", model=model, thinking="native", tag=tag, source_tag=source_tag,
+          source=f"/results/{source_tag}", steps=steps, transfer_run=transfer_run,
+          transfer=f"/results/{transfer_run}/vectors.pt", limit=limit, shard=shard, kv_gb=kv_gb, max_rows=max_rows,
+          **(dict(plan=plan, vectors_run=vectors_run, vectors_run_dir=f"/results/{vectors_run}",
+                  harness_tag=harness_tag, harness=f"/results/{harness_tag}") if plan else {}))

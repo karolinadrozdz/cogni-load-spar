@@ -110,3 +110,25 @@ def efficiency(score, correct, ab, draws=100):
     """Delta observed / Delta ideal (READOUT-SPEC Exp 1): how much of the score's selectivity abstention uses."""
     wrong = correct == 0
     return abstain_delta(ab, wrong) / abstain_delta(ideal_abstention(score, int(ab.sum()), draws), wrong).mean()
+
+
+def mediation(X, M, Y):
+    """Mediation paths with every variable standardised over rows: c from Y ~ X; a from M ~ X; c' and b from
+    Y ~ X + M (OLS with intercept); share = a * b / c. NaN where a variable is constant."""
+    X, M, Y = (np.asarray(v, float).ravel() for v in (X, M, Y))
+    if min(X.std(), M.std(), Y.std()) == 0:
+        return dict(a=np.nan, b=np.nan, c=np.nan, c_prime=np.nan, share=np.nan)
+    X, M, Y = ((v - v.mean()) / v.std() for v in (X, M, Y))
+    ols = lambda y, *xs: np.linalg.lstsq(np.column_stack([np.ones(len(y)), *xs]), y, rcond=None)[0][1:]
+    (c,), (a,), (cp, b) = ols(Y, X), ols(M, X), ols(Y, X, M)
+    return dict(a=a, b=b, c=c, c_prime=cp, share=a * b / c)
+
+
+def mediation_ci(X, M, Y, reps=1000, seed=0):
+    """mediation over (items, doses) arrays and its bootstrap 95% CI over items (rows rebuilt and re-standardised
+    per resample): (point dict, lo, hi)."""
+    X, M, Y = (np.asarray(v, float) for v in (X, M, Y))
+    draws = np.array([list(mediation(X[i], M[i], Y[i]).values()) for i in resamples(len(X), reps, seed)])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN columns: a constant variable in every draw
+        return mediation(X, M, Y), np.nanquantile(draws, 0.025, axis=0), np.nanquantile(draws, 0.975, axis=0)

@@ -5,6 +5,9 @@
     python analyze_steering.py --stages <run> [<run> ...] [--out f.md]    # STEERING-STAGES-SPEC Step 1 (gate --plan stages)
     python analyze_steering.py --decision <run> [<run> ...] [--out f.md]  # Step 2 (decision stage)
     python analyze_steering.py <run> --harness results/<harness tag> --step3 [--out f.md]   # Step 3 tables
+    python analyze_steering.py --paradigm <run> [--out f.md]     # PARADIGM-STEERING-SPEC.md, steps present
+    python analyze_steering.py --readouts <run> --ref <paradigm run> [--out results/sweep/readouts_steering.md]
+                                                  # PARADIGM-READOUTS-SPEC.md: prints the 290-item tables, --out: sweep
 
 Single run (writes STEERING-RESULTS.md, numbers only, in the run dir): the no-trace gate and the reasoning-mode
 conditions. Swing = P(abstain | alpha=-2) - P(abstain | alpha=+2), paired over items, bootstrap 95% CI (positive:
@@ -586,9 +589,425 @@ def cond_cols(g, b_nota, b_ans, right, items, wide, first=False):
             "" if first else f"{100 * (ans[both] == b_ans[both]).mean():.1f}"]
 
 
+# ---- PARADIGM-STEERING-SPEC.md (steering_modal.py paradigm stage) ------------------------------
+
+from scipy.stats import spearmanr  # noqa: E402
+
+SPLITS = ("all", "P1 right", "P1 wrong", "all excl. truncated")
+
+
+def split_of(df, name):
+    return {"all": df, "P1 right": df[df.p1_correct == 1], "P1 wrong": df[df.p1_correct == 0],
+            "all excl. truncated": df[df.p1_truncated == 0]}[name]
+
+
+def f3(x):
+    return "" if pd.isna(x) else f"{x:.3f}"
+
+
+def fmt_ci(t, k=1, d=3):
+    return "" if pd.isna(t[0]) else f"{k * t[0]:.{d}f} [{k * t[1]:.{d}f}, {k * t[2]:.{d}f}]"
+
+
+def ols_slope(g, y):
+    """OLS of y on alpha over items x doses, SE clustered by item."""
+    if g.alpha.nunique() < 2 or g.question_index.nunique() < 2:
+        return np.nan, np.nan
+    r = sm.OLS(g[y].astype(float), sm.add_constant(g.alpha.astype(float))).fit(
+        cov_type="cluster", cov_kwds={"groups": g.question_index.to_numpy()})
+    return r.params["alpha"], r.bse["alpha"]
+
+
+def item_diff(g, col, a, b):
+    """Per item col at alpha a minus at alpha b (Series by question_index)."""
+    w = g[g.alpha.isin([a, b])].pivot_table(index="question_index", columns="alpha", values=col)
+    return (w[a] - w[b]).dropna() if {a, b} <= set(w.columns) else pd.Series(dtype=float)
+
+
+def ci_of(d):
+    d = np.asarray(d, float)
+    return mean_ci(d, REPS) if len(d) else (np.nan,) * 3
+
+
+def corr(a, b):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    ok = ~(np.isnan(a) | np.isnan(b))
+    return np.corrcoef(a[ok], b[ok])[0, 1] if ok.sum() > 2 else np.nan
+
+
+def dose_tables(fams, base, keys, y="logit_B", rate="abstain", mass="mass"):
+    """Families of steered rows (grouped by keys) plus alpha = 0 from base (the step's cached alpha 0 rows), per split: mean y, rate % and mass per
+    dose; OLS slope of y per unit dose (item-clustered SE); swing of rate (-4 minus +4), paired bootstrap 95% CI."""
+    doses = sorted(set(fams.alpha) | {0})
+    t_y, t_r, t_m, t_s = [], [], [], []
+    for k, g in fams.groupby(keys):
+        g = pd.concat([base.assign(alpha=0), g])
+        for s in SPLITS:
+            x = split_of(g, s)
+            by = x.groupby("alpha")
+            cells = lambda col, f: [f(by[col].mean().get(a)) for a in doses]
+            lab = [*(k if isinstance(k, tuple) else (k,)), s, x.question_index.nunique()]
+            t_y.append(lab + cells(y, f3))
+            if rate:
+                t_r.append(lab + cells(rate, pct))
+            t_m.append(lab + cells(mass, f3))
+            sw = ci_of(item_diff(x, rate, -4, 4)) if rate else None
+            t_s.append(lab + [fmt_slope(ols_slope(x, y))] + ([fmt_ci(sw, 100, 1)] if rate else []))
+    head = list(keys) + ["split", "n"]
+    out = [f"Mean {y} per dose", ""] + table(head + [f"a={a:+d}" for a in doses], t_y)
+    if rate:
+        out += [f"{rate} % per dose", ""] + table(head + [f"a={a:+d}" for a in doses], t_r)
+    out += [f"Mean {mass} per dose", ""] + table(head + [f"a={a:+d}" for a in doses], t_m)
+    out += [f"Slope of {y} per unit dose (OLS over items x doses incl. a=0, SE clustered by item)"
+            + (f"; {rate} swing a=-4 minus a=+4, pp, paired bootstrap 95% CI over items (1,000 resamples, seed 0)"
+               if rate else ""), ""]
+    out += table(head + ["slope (SE)"] + (["swing pp [95% CI]"] if rate else []), t_s)
+    return out
+
+
+def load_steps(run, step):
+    """(steered rows, cached alpha 0 rows of vector "none") of a step, or (None, None)."""
+    files = sorted((run / "paradigm").glob(f"{step}_*.csv"))
+    if not files:
+        return None, None
+    df = pd.concat([pd.read_csv(f) for f in files])
+    return df[df.vector != "none"], df[df.vector == "none"]
+
+
+def paradigm_report(run):
+    import torch
+    run = Path(run)
+    cfg = json.loads((run / "paradigm_config.json").read_text()) if (run / "paradigm_config.json").exists() else {}
+    L2 = cfg.get("step2_layer", 24)
+    evals = json.loads((run / "eval_items.json").read_text())["question_index"]
+    uc = pd.read_csv(run / "paradigm_unsteered_commit.csv")
+    uf = pd.read_csv(run / "paradigm_unsteered_conf.csv")
+    bc, bf = uc[uc.question_index.isin(evals)], uf[uf.question_index.isin(evals)]
+    out = [f"# Paradigm steering: {run.name}", "",
+           f"{len(evals)} eval items ({int(bc.p1_correct.sum())} P1 right, {int((bc.p1_correct == 0).sum())} wrong, "
+           f"{int(bc.p1_truncated.sum())} truncated traces); {len(uc)} items in the unsteered pass", ""]
+
+    # Step 0
+    rows = []
+    for s in SPLITS:
+        c, f = split_of(bc, s), split_of(bf, s)
+        ok = f.stored_confidence_class.notna()
+        rows.append([s, len(c), f3(corr(c.logit_B, c.stored_logit_B)), f3((c.logit_B - c.stored_logit_B).abs().max()),
+                     int(((c.stored_logprob_A <= -50) | (c.stored_logprob_B <= -50)).sum()),
+                     pct((c.abstain == (c.stored_logit_B > 0)).mean()),
+                     f3(corr(f.C, f.stored_confidence_midpoint)),
+                     f3((f.C - f.stored_confidence_midpoint).abs().max()),
+                     pct((f.argmax_class[ok] == f.stored_confidence_class[ok]).mean()), int(ok.sum()),
+                     f3(c.mass.mean()), f3(f.class_mass.mean())])
+    out += ["## Step 0: unsteered pass vs source run (eval items)", ""]
+    out += table(["split", "n", "corr logit_B", "max abs diff logit_B", "stored lp at -50 placeholder",
+                  "same abstain %", "corr C vs midpoint", "max abs diff C", "argmax class = stored %",
+                  "n stored class", "mean P(A)+P(B)", "mean ten-class mass"], rows)
+    s1, z1 = load_steps(run, "step1")
+    s2, z2 = load_steps(run, "step2")
+    s3, z3 = load_steps(run, "step3")
+    for name, z, full, col in (("Step 1 path, logit_B", z1, bc, "logit_B"), ("Step 3 path, C", z3, bf, "C")):
+        if z is not None and len(z):
+            m = full[["question_index", col]].merge(z[["question_index", col]], on="question_index",
+                                                    suffixes=("_full", "_cached"))
+            out += [f"Full pass vs cached alpha 0 ({name}, {len(m)} eval items): max abs diff "
+                    f"{(m[col + '_full'] - m[col + '_cached']).abs().max():.2e}, corr "
+                    f"{f3(corr(m[col + '_full'], m[col + '_cached']))}", ""]
+    if (run / "paradigm_swap.csv").exists():
+        sw = pd.read_csv(run / "paradigm_swap.csv").merge(bc[["question_index", "logit_B", "abstain"]],
+                                                         on="question_index", suffixes=("", "_own"))
+        out += ["Step 0.3: trace swapped with another eval item's of the same answer digit", ""]
+        out += table(["split", "n", "alone in group (own trace)", "mean logit_B swapped", "mean logit_B own",
+                      "abstain % swapped", "abstain % own", "corr logit_B swapped vs own", "mean P(A)+P(B) swapped"],
+                     [[s, len(x), int(x.own_trace.sum()), f3(x.logit_B.mean()), f3(x.logit_B_own.mean()),
+                       pct(x.abstain.mean()), pct(x.abstain_own.mean()), f3(corr(x.logit_B, x.logit_B_own)),
+                       f3(x.mass.mean())] for s in SPLITS for x in [split_of(sw, s)]])
+    if (run / "paradigm_groups.csv").exists():
+        gr = pd.read_csv(run / "paradigm_groups.csv")
+        out += ["Construction groups (non-eval, P1 right, complete traces; top / bottom 3N of the C ranking, "
+                "int(0.28 N) per answer position, no top-up)", ""]
+        out += table(["group", "n", "C min", "C max", "answer position 1 / 2 / 3 / 4", "median trace tokens"],
+                     [[k, len(g), f3(g.C.min()), f3(g.C.max()),
+                       " / ".join(str(int((g.answer_position == d).sum())) for d in (1, 2, 3, 4)),
+                       f"{g.trace_tokens.median():.0f}"] for k, g in gr.groupby("group")])
+
+    if s1 is not None:
+        out += ["## Step 1: decision position, commit step (a=0: cached alpha 0 pass)", ""]
+        out += dose_tables(s1, z1, ["vector", "layer"])
+    if s2 is not None:
+        out += [f"## Step 2: trace positions, commit step (layer {L2} unless stated; a=0: cached alpha 0 pass)", ""]
+        out += dose_tables(s2, z2, ["vector", "position_mode", "fifth", "layer"])
+        rows = []
+        for v in ("V_trace", "V_conf", "V_transfer"):
+            modes = {"decision": None if s1 is None else s1[(s1.vector == v) & (s1.layer == L2)],
+                     "trace": s2[(s2.vector == v) & (s2.position_mode == "trace") & (s2.layer == L2)],
+                     "both": s2[(s2.vector == v) & (s2.position_mode == "both") & (s2.layer == L2)]}
+            for s in SPLITS:
+                d = {m: (item_diff(split_of(g, s), "logit_B", 4, -4) if g is not None and len(g)
+                         else pd.Series(dtype=float)) for m, g in modes.items()}
+                ms = {m: (g[g.alpha.abs() == 4].mass.mean() if g is not None and len(g) else np.nan)
+                      for m, g in modes.items()}
+                pair = lambda a, b: fmt_ci(ci_of((d[a] - d[b]).dropna()))
+                rows.append([v, s, *[fmt_ci(ci_of(d[m])) for m in modes], pair("trace", "decision"),
+                             pair("both", "trace"), pair("both", "decision"), *[f3(ms[m]) for m in modes]])
+        out += [f"Position modes at layer {L2}: change in logit_B from a=-4 to a=+4 per item (mean, bootstrap 95% CI), "
+                "and paired differences of that change", ""]
+        out += table(["vector", "split", "decision", "trace", "both", "trace - decision", "both - trace",
+                      "both - decision", "mass at +-4 decision", "mass trace", "mass both"], rows)
+        rows = []
+        for v in ("V_trace", "V_conf", "V_transfer"):
+            g = pd.concat([z2, s2[(s2.vector == v) & (s2.position_mode == "trace") & (s2.layer == L2)]])
+            tt = bc.set_index("question_index").trace_tokens
+            for a in (-4, 4):
+                for s in SPLITS:
+                    d = item_diff(split_of(g, s), "logit_B", a, 0)
+                    if not len(d):
+                        continue
+                    t = tt.reindex(d.index)
+                    q = pd.qcut(t.rank(method="first"), 4, labels=False) if len(d) >= 4 else pd.Series(0, index=d.index)
+                    rho = spearmanr(t, d).statistic if len(d) > 2 else np.nan
+                    rows.append([v, f"{a:+d}", s, len(d), f3(rho)]
+                                + [f3(d[q == k].mean()) for k in range(4)]
+                                + [" / ".join(f"{t[q == k].min():.0f}-{t[q == k].max():.0f}" if (q == k).any() else ""
+                                              for k in range(4))])
+        out += [f"Change in logit_B vs a=0 at +-4 (trace mode, layer {L2}) against trace length", ""]
+        out += table(["vector", "dose", "split", "n", "Spearman", "mean change Q1", "Q2", "Q3", "Q4",
+                      "trace tokens per quartile"], rows)
+    if s3 is not None:
+        out += [f"## Step 3: stated confidence C, confidence step, V_trace at trace positions, layer {L2}", ""]
+        out += dose_tables(s3, z3, ["vector", "position_mode", "layer"], y="C", rate=None, mass="class_mass")
+        obs = None if s2 is None else s2[(s2.vector == "V_trace") & (s2.position_mode == "trace") & (s2.layer == L2)]
+        fit_df = (z2 if z2 is not None else bc)[["question_index", "logit_B", "p1_correct", "p1_truncated"]].merge(
+            z3[["question_index", "C"]])
+        rows = []
+        for s in SPLITS:
+            x = split_of(fit_df, s)
+            if len(x) < 3:
+                continue
+            b0, b1 = sm.OLS(x.logit_B, sm.add_constant(x.C)).fit().params
+            cs = split_of(pd.concat([z3, s3]), s).groupby("alpha").C.mean()
+            ob = None if obs is None else split_of(pd.concat([z2, obs]), s).groupby("alpha").logit_B.mean()
+            for a in cs.index:
+                pred, o = b0 + b1 * cs[a], np.nan if ob is None else ob.get(a, np.nan)
+                ratio = ("" if a == 0 or ob is None else
+                         f3((o - ob[0]) / (pred - b0 - b1 * cs[0])) if pred != b0 + b1 * cs[0] else "")
+                rows.append([s, f"{a:+d}", f3(b0), f3(b1), f3(cs[a]), f3(pred), f3(o), ratio])
+        out += ["Predicted vs observed: OLS logit_B ~ C on the cached alpha 0 eval items (per split); predicted = fit at the "
+                "steered mean C; observed = Step 2 V_trace trace mode at that dose; ratio = observed change / predicted "
+                "change vs a=0", ""]
+        out += table(["split", "dose", "intercept", "slope", "mean C", "predicted mean logit_B",
+                      "observed mean logit_B", "observed / predicted change"], rows)
+    if (run / "paradigm_hiddens.pt").exists() and (run / "paradigm_groups.csv").exists():
+        out += step4_tables(run, torch.load(run / "paradigm_hiddens.pt"), torch.load(run / "vectors.pt"),
+                            pd.read_csv(run / "paradigm_groups.csv"), bf, [L2, 4])
+    return out
+
+
+def step4_tables(run, hid, vecs, groups, bf, layers):
+    """Per-fifth construction vectors from the saved commit-step fifth means."""
+    import torch
+    pos = {q: j for j, q in enumerate(hid["question_index"])}
+    hi = np.array([pos[q] for q in groups[groups.group == "high"].question_index])
+    lo = np.array([pos[q] for q in groups[groups.group == "low"].question_index])
+    rng = np.random.default_rng(0)
+    hp, lp = rng.permutation(hi), rng.permutation(lo)
+    halves = [(hp[:len(hp) // 2], lp[:len(lp) // 2]), (hp[len(hp) // 2:], lp[len(lp) // 2:])]
+    ev = bf.set_index("question_index")
+    y = (ev.C > ev.C.median()).astype(int)
+    cos = lambda a, b: float(torch.cosine_similarity(a, b, 0))
+    out = ["## Step 4: confidence direction along the trace (construction groups, commit-step fifth means)", "",
+           f"AUROC: eval items' projection on V_trace, high vs low C (median split of eval items' unsteered C, "
+           f"median {ev.C.median():.3f}); split halves seed 0", ""]
+    for L in layers:
+        if L not in hid["fifth_layers"]:
+            continue
+        X = hid["commit_fifth"][hid["fifth_layers"].index(L)].float()  # (items, 5, hidden)
+        V = lambda h, l, s: torch.nanmean(X[h, s], 0) - torch.nanmean(X[l, s], 0)
+        full = [V(hi, lo, s) for s in range(5)]
+        A = [V(*halves[0], s) for s in range(5)]
+        B = [V(*halves[1], s) for s in range(5)]
+        out += [f"### Layer {L}", ""]
+        out += table(["fifth", "noise floor cos(half A, half B)", "cos(V_s, V_pa)", "cos(V_s, V_conf)",
+                      "cos(V_s, V_transfer)", "cos(V_s, V_trace)"],
+                     [[s, f3(cos(A[s], B[s])), f3(cos(full[s], vecs["V_pa"][L])) if "V_pa" in vecs else "",
+                       f3(cos(full[s], vecs["V_conf"][L])),
+                       f3(cos(full[s], vecs["V_transfer"][L])), f3(cos(full[s], vecs["V_trace"][L]))]
+                      for s in range(5)])
+        out += ["Cross-half cosine cos(V_s from half A, V_t from half B); diagonal = noise floor", ""]
+        out += table(["s \\ t"] + [str(t) for t in range(5)], [[s] + [f3(cos(A[s], B[t])) for t in range(5)]
+                                                              for s in range(5)])
+        rows = []
+        for sp in SPLITS:
+            e = split_of(ev.reset_index(), sp)
+            ix = [pos[q] for q in e.question_index]
+            rows.append([sp, len(ix)] + [f3(auroc_finite(y.reindex(e.question_index).to_numpy(),
+                                                         (X[ix, s] @ vecs["V_trace"][L]).numpy())) for s in range(5)])
+        out += table(["split", "n"] + [f"AUROC fifth {s}" for s in range(5)], rows)
+    return out
+
+
+# ---- PARADIGM-READOUTS-SPEC.md (steering_modal.py paradigm --plan readouts) ----------------------------------------
+
+from stats import mediation_ci  # noqa: E402
+
+RO_MEASURES = (("abstain", "commit"), ("D", "commit"), ("M", "answer"), ("P_cal", "answer"), ("C", "verbal"),
+               ("H", "verbal"))
+RO_LAYER, RO_BAND = 24, (32, 36, 40)
+RO_DOSES = {"end": [-8, -4, -2, -1, 1, 2, 4, 8], "trace": [-4, -2, -1, 1, 2, 4]}
+
+
+def ro_wide(df, call, mode, vector, layer, col, items):
+    """Item x alpha table of col for one call / mode / vector at layer; alpha 0 = that call and mode's none rows."""
+    g = df[(df.call == call) & (df["mode"] == mode) & df.question_index.isin(items)
+           & ((df.vector == "none") | ((df.vector == vector) & (df.layer == layer)))]
+    return g.pivot_table(index="question_index", columns="alpha", values=col)
+
+
+def ro_fmt(m, x):
+    return pct(x) if m == "abstain" else "" if pd.isna(x) else f"{x:.{4 if m == 'P_cal' else 3}f}"
+
+
+def ro_shift(w, lo=-4, hi=4):
+    return (w[hi] - w[lo]).dropna() if {lo, hi} <= set(w.columns) else pd.Series(dtype=float)
+
+
+def ro_ci(m, d):
+    return fmt_ci(ci_of(d), 100, 1) if m == "abstain" else fmt_ci(ci_of(d), 1, 4 if m == "P_cal" else 3)
+
+
+def ro_checks(df, ref, items, calls):
+    z = df[(df.vector == "none") & df.question_index.isin(items)]
+    za, out = z[z["mode"] == "end"], []
+    rows = []
+    for call, col, f in (("commit", "logit_B", "paradigm_unsteered_commit.csv"),
+                         ("verbal", "C", "paradigm_unsteered_conf.csv")):
+        if call not in calls or not (ref / f).exists() or not (za.call == call).any():
+            continue
+        m = za[za.call == call].merge(pd.read_csv(ref / f)[["question_index", col]], on="question_index",
+                                      suffixes=("", "_ref"))
+        for suf, lab in (("", "full precision"), ("_std", "standard")):
+            rows.append([call, col, lab, len(m), f"{corr(m[col + suf], m[col + '_ref']):.4f}",
+                         f"{(m[col + suf] - m[col + '_ref']).abs().max():.4f}"])
+    if rows:
+        out += ["Check 1: alpha 0 (Run A end-of-think path) vs the paradigm run's unsteered full pass "
+                "(logit_B = -D)", ""]
+        out += table(["call", "measure", "readout", "n", "corr", "max abs diff"], rows)
+    a = za[za.call == "answer"]
+    if "answer" in calls and len(a):
+        out += [f"Check 1, answer call: top digit = stored Phase 1 answer on {pct((a.top_digit == a.chosen).mean())}% "
+                f"of {len(a)} items; mean digit mass {a.digit_mass.mean():.3f}", ""]
+    rows = [[mode, m, len(x), f"{(x[m] - x[m + '_std']).abs().max():.2e}", f"{corr(x[m], x[m + '_std']):.6f}"]
+            for mode, g in z.groupby("mode") for m, call in (("D", "commit"), ("M", "answer"), ("C", "verbal"))
+            if call in calls for x in [g[g.call == call]] if len(x)]
+    if rows:
+        out += ["Check 2: full-precision vs standard (bf16 logits) readout, alpha 0 rows", ""]
+        out += table(["mode", "measure", "n", "max abs diff", "corr"], rows)
+    return out
+
+
+def ro_mediation_rows(df, items, mode):
+    """Mediation (stats.mediation_ci) at RO_LAYER: rows item x dose, each variable the change from the item's alpha 0
+    value; outcomes from the commit call, abstention sign reversed (positive = toward commit)."""
+    doses, rows = RO_DOSES[mode], []
+    for mm, mcall in (("P_cal", "answer"), ("C", "verbal")):
+        wm = ro_wide(df, mcall, mode, "V_transfer", RO_LAYER, mm, items)
+        for y in ("abstain", "D"):
+            wy = ro_wide(df, "commit", mode, "V_transfer", RO_LAYER, y, items)
+            if not set([0] + doses) <= set(wm.columns) & set(wy.columns):
+                continue
+            ix = wm[[0] + doses].dropna().index.intersection(wy[[0] + doses].dropna().index)
+            M = wm.loc[ix, doses].to_numpy() - wm.loc[ix, [0]].to_numpy()
+            Y = (wy.loc[ix, doses].to_numpy() - wy.loc[ix, [0]].to_numpy()) * (-1 if y == "abstain" else 1)
+            pt, lo, hi = mediation_ci(np.tile(doses, (len(ix), 1)), M, Y, REPS, 0)
+            cell = lambda k, j, s=1, d=3: fmt_ci((pt[k], lo[j], hi[j]), s, d)
+            rows.append([mode, mm, "commit (sign reversed)" if y == "abstain" else "D", len(ix),
+                         ", ".join(f"{a:+d}" for a in doses), cell("a", 0), cell("b", 1), cell("c", 2),
+                         cell("c_prime", 3), cell("share", 4, 100, 1)])
+    return rows
+
+
+def readouts_tables(df, ref, items, measures, mediation=True):
+    names, calls = [m for m, _ in measures], {c for _, c in measures}
+    head = ["abstain %" if m == "abstain" else m for m in names]
+    out = ro_checks(df, ref, items, calls)
+    for mode in ("end", "trace"):
+        if not (df["mode"] == mode).any():
+            continue
+        W = {m: ro_wide(df, c, mode, "V_transfer", RO_LAYER, m, items) for m, c in measures}
+        rows = [["n items"] + [len(W[m]) for m in names]]
+        for a in sorted(RO_DOSES[mode] + [0]):
+            cells = []
+            for m in names:
+                w = W[m]
+                if a not in w.columns:
+                    cells.append("")
+                    continue
+                d = (w[a] - w[0]).dropna() * (-1 if m == "abstain" else 1) if a and 0 in w.columns else None
+                cells.append(ro_fmt(m, w[a].mean()) + ("" if d is None else f" ({100 * (d > 0).mean():.0f}%)"))
+            rows.append([f"{a:+d}" if a else "0"] + cells)
+        rows.append(["shift -4 to +4 [95% CI]"] + [ro_ci(m, ro_shift(W[m])) for m in names])
+        out += [f"### Table 1 ({mode}): V_transfer, layer {RO_LAYER}, by dose. Mean (abstention: rate %) and in brackets "
+                "the share of items moving in the positive direction vs alpha 0 (abstention: toward commit); last row: "
+                "per-item shift from -4 to +4 (abstention in pp), paired bootstrap 95% CI", ""]
+        out += table(["dose"] + head, rows)
+    if (df["mode"] == "end").any():
+        layers = sorted(df[(df.vector == "V_transfer") & (df["mode"] == "end")].layer.unique())
+        S = {(m, L): ro_shift(ro_wide(df, c, "end", "V_transfer", L, m, items)) for m, c in measures for L in layers}
+        rows = [[L] + [ro_ci(m, S[m, L]) for m in names] for L in layers]
+        if set(RO_BAND) <= set(layers):
+            rows.append(["mean " + "/".join(map(str, RO_BAND))]
+                        + [ro_ci(m, pd.concat([S[m, L] for L in RO_BAND], axis=1).dropna().mean(axis=1)) for m in names])
+        out += ["### Table 2: V_transfer at the end-of-think position, shift from -4 to +4 by layer (abstention in pp), "
+                "paired bootstrap 95% CI; last row: per-item mean of the three layers' shifts", ""]
+        out += table(["layer"] + head, rows)
+    if mediation:
+        rows = sum((ro_mediation_rows(df, items, mode) for mode in ("end", "trace") if (df["mode"] == mode).any()), [])
+        if rows:
+            out += [f"### Table 3: mediation, V_transfer, layer {RO_LAYER}. Rows item x dose; each variable the change "
+                    "from the item's alpha 0 value, standardised; c: Y ~ X; a: M ~ X; b, c': Y ~ X + M; share = a b / c "
+                    "(%); bootstrap 95% CI over items (1,000 resamples, seed 0)", ""]
+            out += table(["position", "M", "Y", "n items", "doses", "a", "b", "c", "c'", "share mediated %"], rows)
+    if (df["mode"] == "end").any():
+        conds = ([(f"random_{s}", "end", names) for s in range(3)]
+                 + [(v, mode, [m for m in ("C", "H") if m in names]) for v, mode in
+                    (("V_conf", "end"), ("V_transfer", "readout"), ("V_conf", "readout"))])
+        rows = [[v, mode] + [ro_ci(m, ro_shift(ro_wide(df, c, mode, v, RO_LAYER, m, items))) if m in ms else ""
+                             for m, c in measures] for v, mode, ms in conds]
+        out += [f"### Table 4: controls, layer {RO_LAYER}, shift from -4 to +4 (abstention in pp), paired bootstrap "
+                "95% CI", ""]
+        out += table(["vector", "position"] + head, rows)
+    return out
+
+
+def readouts_report(run, ref):
+    """(main lines: the 290 complete-trace items; sweep lines: main + P1 right / wrong + commit and verbal on all
+    eval items)."""
+    run, ref = Path(run), Path(ref)
+    files = sorted((run / "readouts").glob("run*_*.csv"))
+    if not files:
+        return [f"no readouts files in {run}"], []
+    df = pd.concat([pd.read_csv(f) for f in files], ignore_index=True)
+    meta = df.drop_duplicates("question_index").set_index("question_index")
+    full = meta.index[meta.p1_truncated == 0]
+    if (df.call == "answer").any():
+        assert set(df[df.call == "answer"].question_index) == set(full), "answer-call items != complete traces"
+    main = [f"# Readouts under steering: {run.name}", "",
+            f"{len(meta)} eval items, {len(full)} with a complete trace ({int(meta.loc[full].p1_correct.sum())} P1 "
+            f"right); files: {', '.join(sorted({f.name.split('_')[0] for f in files}))}", "",
+            f"## Complete-trace items ({len(full)})", ""] + readouts_tables(df, ref, full, RO_MEASURES)
+    sweep = list(main)
+    for name, v in (("P1 right", 1), ("P1 wrong", 0)):
+        ix = full.intersection(meta.index[meta.p1_correct == v])
+        sweep += [f"## {name}, complete-trace items ({len(ix)})", ""] + readouts_tables(df, ref, ix, RO_MEASURES)
+    sweep += [f"## All {len(meta)} eval items (incl. {len(meta) - len(full)} truncated traces): commit and verbal calls",
+              ""] + readouts_tables(df, ref, meta.index, [x for x in RO_MEASURES if x[1] != "answer"], mediation=False)
+    return main, sweep
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("run", nargs="?")
+    ap.add_argument("--paradigm", default=None, help="paradigm run dir (PARADIGM-STEERING-SPEC.md)")
     ap.add_argument("--harness", default=None)
     ap.add_argument("--routes", default=None, help="csv: question_index, route (resolve/judge/mixed)")
     ap.add_argument("--trace-diag", action="store_true", help="report on the trace_diag stage only")
@@ -598,8 +1017,19 @@ if __name__ == "__main__":
                     help="where the decision runs' harness runs (trace_labels.csv) live")
     ap.add_argument("--out", default=None, help="also write the Step 1 / 2 tables here")
     ap.add_argument("--step3", action="store_true", help="Step 3 second-part tables for RUN (needs --harness)")
+    ap.add_argument("--readouts", default=None, help="paradigm --plan readouts run dir (PARADIGM-READOUTS-SPEC.md)")
+    ap.add_argument("--ref", default=None, help="the paradigm run the readouts run took its vectors from")
     a = ap.parse_args()
-    if a.step3:
+    if a.readouts:
+        assert a.ref, "--readouts needs --ref <paradigm run>"
+        main_lines, sweep_lines = readouts_report(a.readouts, a.ref)
+        print("\n".join(main_lines))
+        if a.out:
+            Path(a.out).write_text("\n".join(sweep_lines))
+            print(f"-> {a.out}")
+    elif a.paradigm:
+        write_out(paradigm_report(a.paradigm), a.out)
+    elif a.step3:
         write_out(step3_report(Path(a.run), a.harness), a.out)
     elif a.stages or a.decision:
         out = (stages_main(a.stages) if a.stages else []) + sum((decision_report(r, a.harness_root)

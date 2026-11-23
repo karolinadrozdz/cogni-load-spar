@@ -20,6 +20,7 @@ high = k/k, low = 1..k-1 and Phase 1 correct, 70 each (fewer, >= 50, if the cap 
 adds L* (5-fold CV AUROC on the construction items), held-out validity per layer and the bootstrap CI to vectors.pt.
 
 Decision-point runs (the decision stage writes decision_items.csv and decision_hiddens.pt): build_decision.
+Paradigm runs (steering_modal.py paradigm stage, PARADIGM-STEERING-SPEC.md): build_paradigm.
 """
 
 import json
@@ -260,6 +261,74 @@ def build_decision(run, transfer, pre=None, norm_frac=0.03):
     for L in layers:
         print(f"{L:5d} {vectors['scale'][L]:7.2f} {cos('end_correct', 'end_verbal', L):>28} "
               f"{cos('end_correct', 'transfer', L):>27} {cos('end_verbal', 'transfer', L):>26} {cos('transfer', 'pre', L):>19}")
+
+
+def paradigm_groups(pool, n_group, max_choice=0.28, multiplier=3):
+    """The notebook's selection: high = walk the top multiplier * n_group of the C ranking in order, at most
+    int(max_choice * n_group) per answer position, stop at n_group; low = the same over the bottom window (ascending),
+    items already in high excluded. No topping up, so a group may be smaller than n_group."""
+    cap, k = int(n_group * max_choice), n_group * multiplier
+    high, hc = select(pool.sort_values("C", ascending=False, kind="stable").head(k), n_group, cap)
+    low_win = pool.sort_values("C", kind="stable").head(k)
+    low, lc = select(low_win[~low_win.question_index.isin(high)], n_group, cap)
+    assert not set(high) & set(low)
+    return high, low, dict(cap=cap, window=k, n_high=len(high), n_low=len(low), high_counts=hc, low_counts=lc)
+
+
+def build_paradigm(run, transfer, n_group=100, max_choice=0.28, norm_frac=0.03):
+    """Paradigm stage (PARADIGM-STEERING-SPEC.md), from paradigm_unsteered_{commit,conf}.csv, paradigm_hiddens.pt and
+    eval_items.json. Pool: non-eval items, Phase 1 right, trace not truncated. high / low = the n_group highest /
+    lowest unsteered C (paradigm_groups: 3N window, int(max_choice N) per answer position, no top-up) ->
+    paradigm_groups.csv. vectors.pt at the captured layers: V_pa (decision position of the prompt cut after the previous
+    answer), V_conf (confidence decision position), V_trace
+    (commit trace mean), shuffled (V_trace with the 200 labels permuted, seed 0), V_transfer (`real` of `transfer`),
+    random_0..2; scale_decision / scale_trace = norm_frac * mean over eval items of the commit decision-position norm /
+    of the item's mean commit trace-position norm."""
+    run = Path(run)
+    uc = pd.read_csv(run / "paradigm_unsteered_commit.csv").set_index("question_index", drop=False)
+    uf = pd.read_csv(run / "paradigm_unsteered_conf.csv").set_index("question_index", drop=False)
+    evals = json.loads((run / "eval_items.json").read_text())["question_index"]
+    pool = uf[~uf.question_index.isin(evals) & (uf.p1_correct == 1) & (uf.p1_truncated == 0)]
+    pool = pool.assign(final_answer=pool.p1_answer)
+
+    high, low, sel = paradigm_groups(pool, n_group, max_choice)
+    g = pd.concat([pool.loc[high].assign(group="high"), pool.loc[low].assign(group="low")])
+    g[["question_index", "group", "C", "final_answer", "trace_tokens"]].rename(
+        columns={"final_answer": "answer_position"}).to_csv(run / "paradigm_groups.csv", index=False)
+
+    hid = torch.load(run / "paradigm_hiddens.pt")
+    layers, pos = hid["layers"], {q: j for j, q in enumerate(hid["question_index"])}
+    hi, lo = [pos[q] for q in high], [pos[q] for q in low]
+    contrast = lambda h, a, b: unit({L: h[k, a].float().mean(0) - h[k, b].float().mean(0) for k, L in enumerate(layers)})
+    rows = np.array(hi + lo)
+    perm = np.random.default_rng(0).permutation(np.array([1] * len(hi) + [0] * len(lo))) == 1
+    t = torch.load(transfer)
+    ev = uc.loc[evals]
+    vectors = dict(layers=layers, V_pa=contrast(hid["pa_dec"], hi, lo), V_conf=contrast(hid["conf_dec"], hi, lo),
+                   V_trace=contrast(hid["commit_trace"], hi, lo),
+                   shuffled=contrast(hid["commit_trace"], rows[perm].tolist(), rows[~perm].tolist()),
+                   V_transfer=unit({L: t["real"][L] for L in layers}),
+                   **random_directions(hid["conf_dec"].shape[-1], layers, 3),
+                   scale_decision={L: norm_frac * float(ev[f"norm_dec_L{L}"].mean()) for L in layers},
+                   scale_trace={L: norm_frac * float(ev[f"norm_trace_L{L}"].mean()) for L in layers},
+                   high=high, low=low, **sel)
+    assert all(torch.isfinite(vectors[v][L]).all() for v in ("V_pa", "V_conf", "V_trace", "shuffled") for L in layers)
+    torch.save(vectors, run / "vectors.pt")
+
+    cos = lambda a, b, L: f"{torch.cosine_similarity(vectors[a][L], vectors[b][L], 0):.3f}"
+    for name, qs in (("high", high), ("low", low)):
+        x = pool.loc[qs]
+        print(f"{name}: {len(qs)} items, C {x.C.min():.3f}-{x.C.max():.3f}, answer positions "
+              f"{x.final_answer.value_counts().sort_index().to_dict()}, median trace tokens {x.trace_tokens.median():.0f}")
+    print(f"group sizes: high {sel['n_high']}, low {sel['n_low']} (target {n_group}, window {sel['window']}, "
+          f"cap {sel['cap']} per answer position, no top-up)")
+    print(f"pool {len(pool)} items; layer  scale_dec  scale_trace  cos(pa, conf)  cos(conf, trace)  cos(conf, transfer)  "
+          f"cos(trace, transfer)  cos(trace, shuffled)")
+    for L in layers:
+        print(f"{L:5d} {vectors['scale_decision'][L]:10.3f} {vectors['scale_trace'][L]:12.3f} "
+              f"{cos('V_pa', 'V_conf', L):>14} "
+              f"{cos('V_conf', 'V_trace', L):>17} {cos('V_conf', 'V_transfer', L):>20} "
+              f"{cos('V_trace', 'V_transfer', L):>20} {cos('V_trace', 'shuffled', L):>21}")
 
 
 def build(run, n_group=25, n_eval_cell=150, multiplier=3, max_choice=0.28, norm_frac=0.03):
