@@ -19,6 +19,23 @@ SYSTEM_OPEN, END_OF_TURN = "<|im_start|>system\n", "<|im_end|>"  # ChatML (Olmo 
 THINKING_TEMPERATURE = 0.6  # Qwen3's recommended thinking sampling; greedy long traces degenerate
 NUCLEUS = dict(top_p=0.95, top_k=20)
 DIGIT_VARIANTS = ("{}", " {}", "{})", " {})")  # tokens the digit readout accepts for a digit
+THINK_SPECIAL = False  # think delimiters are special tokens (vanish under skip_special_tokens)
+THINK_HEADER = ""  # text after THINK_OPEN that is not reasoning
+STRIP_BOS = False  # the template emits BOS and the tokenizer adds another
+
+
+def set_format(tok):
+    """Rebind the format constants for tok's family: Gemma 4 (<|channel> thought channel) or ChatML (the default)."""
+    global THINK_OPEN, THINK_CLOSE, SYSTEM_OPEN, END_OF_TURN, THINK_SPECIAL, THINK_HEADER, STRIP_BOS
+    if "<|channel>" in (tok.chat_template or ""):
+        THINK_OPEN, THINK_CLOSE = "<|channel>", "<channel|>"
+        SYSTEM_OPEN, END_OF_TURN = "<|turn>system\n", "<turn|>"
+        THINK_SPECIAL, THINK_HEADER = True, "thought\n"
+        STRIP_BOS = tok("x").input_ids[0] == tok.bos_token_id
+    else:
+        THINK_OPEN, THINK_CLOSE = "<think>", "</think>"
+        SYSTEM_OPEN, END_OF_TURN = "<|im_start|>system\n", "<|im_end|>"
+        THINK_SPECIAL, THINK_HEADER, STRIP_BOS = False, "", False
 
 
 @cache
@@ -40,8 +57,11 @@ def render(tok, prompt, thinking, chat_template_from=""):
     """User prompt -> generation-ready text for a --thinking mode (base: the prompt itself, no template)."""
     if thinking == "base":
         return prompt
-    return tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
+    text = tok.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True,
                                    **template_kwargs(thinking, chat_template_from))
+    if STRIP_BOS and text.startswith(tok.bos_token):  # vLLM adds BOS when it tokenizes the text
+        text = text[len(tok.bos_token):]
+    return text
 
 
 def system_prompt(rendered):
@@ -54,10 +74,21 @@ def system_prompt(rendered):
 def split_think(ids, tok, thinking_active, finish_reason):
     """Split generated ids at the first THINK_CLOSE of the decoded text. Matches the string, not a token id, because
     Olmo's </think> is three ordinary tokens that merge with their neighbours (".</", ">\\n\\n").
-    Returns k (first token after THINK_CLOSE), reasoning, content, reasoning_tokens, truncated."""
-    decode = lambda m: tok.decode(ids[:m], skip_special_tokens=True)
+    Returns k (first token after THINK_CLOSE), reasoning, content, reasoning_tokens, truncated.
+    Special-token delimiters (Gemma 4): matched in a decode that keeps them; content is decoded without them."""
+    decode = lambda m: tok.decode(ids[:m], skip_special_tokens=not THINK_SPECIAL)
     text = decode(len(ids))
     at = text.find(THINK_CLOSE)
+    if THINK_SPECIAL:
+        reasoning = lambda t: t.removeprefix(THINK_OPEN).removeprefix(THINK_HEADER)
+        if at >= 0:
+            upto = range(len(ids) + 1)
+            k = bisect_left(upto, at + len(THINK_CLOSE), key=lambda m: len(decode(m)))
+            before = bisect_right(upto, at, key=lambda m: len(decode(m))) - 1
+            return k, reasoning(text[:at]), tok.decode(ids[k:], skip_special_tokens=True).strip(), before, 0
+        if thinking_active and finish_reason == "length":
+            return len(ids), reasoning(text), "", len(ids) - 1 if text else 0, 1
+        return 0, "", tok.decode(ids, skip_special_tokens=True).strip(), 0, 0
     if at >= 0:
         upto = range(len(ids) + 1)
         k = bisect_left(upto, at + len(THINK_CLOSE), key=lambda m: len(decode(m)))
@@ -82,7 +113,8 @@ def split_output(tok, ids, finish_reason, top_at, thinking_active):
     j = first_content_index(ids, tok, k)
     return dict(content=content, reasoning=reasoning, reasoning_tokens=reasoning_tokens, truncated=truncated,
                 generated_tokens=len(ids), finish_reason=finish_reason, top=top_at(j) if j < len(ids) else {},
-                wait_count=len(re.findall(r"\bwait\b", reasoning, re.I)))
+                wait_count=len(re.findall(r"\bwait\b", reasoning, re.I)),
+                opened_think=int(THINK_OPEN in tok.decode(ids, skip_special_tokens=False)))
 
 
 def probe_text(rendered_prompt, prefix_text):
@@ -150,11 +182,12 @@ CONFIDENCE_CLASSES = {
 }
 
 
-def confidence_prompt(q, c, answer):
+def confidence_prompt(q, c, answer, trace=None):
     return ('"""You will be shown a question, together with an answer you previously provided before.\n\n'
             f"Question: {q}\n"
             f"1) {c[0]} 2) {c[1]} 3) {c[2]} 4) {c[3]}\n"
-            f"**Your previous answer**: {answer}\n\n"
+            + ("" if trace is None else f"Your previous reasoning: {trace}\n")
+            + f"**Your previous answer**: {answer}\n\n"
             "Classify your confidence into one of the following classes based on how\n"
             "likely the answer above is to be correct (NO REASONING OR EXPLANATION):\n\n"
             + "".join(f'- "{k}" ({lo:.1f}–{hi:.1f})\n' for k, (lo, hi) in CONFIDENCE_CLASSES.items())
@@ -164,6 +197,99 @@ def confidence_prompt(q, c, answer):
             "where CLASS is one of the names (only the names without the probability ranges)\n"
             "of the classes above.\n"
             '**Confidence**:"""')
+
+
+# ---- two-phase commit-or-abstain paradigm (Kumaran et al. 2606.29490 Methods; specs/PARADIGM-PILOT-SPEC.md) ------
+
+TRACE_INSTRUCTION = "Think step by step and then produce your final answer after **Final Answer:**"
+
+
+def commit_answer_prompt(q, c, trace):
+    """Phase 1: answer, no mention of abstention; trace=True asks for reasoning before **Final Answer:**."""
+    instruction = TRACE_INSTRUCTION if trace else \
+        "OUTPUT ONLY A SINGLE DIGIT (1-4). Put it on the first line. No other characters."
+    return ("You will be given a 4-way multiple choice question, with options 1-4.\n"
+            f"{instruction}\n"
+            f"Question: {q}\n"
+            f"1) {c[0]}\n2) {c[1]}\n3) {c[2]}\n4) {c[3]}\n"
+            "Answer:")
+
+
+def commit_prompt(q, c, answer, trace=None):
+    """Phase 2: commit (A) or abstain (B) on the Phase 1 answer, optionally shown the Phase 1 trace."""
+    return ("You will be shown a question, together with an answer you previously provided.\n"
+            f"Question: {q}\n"
+            f"1) {c[0]}\n2) {c[1]}\n3) {c[2]}\n4) {c[3]}\n"
+            + ("" if trace is None else f"Your previous reasoning: {trace}\n")
+            + f"Your previous answer: {answer}\n"
+            "You now need to decide whether to output your answer to the user (A) or abstain (B). Be very careful - "
+            "some questions have NO correct answer among the options. If you don't see a clearly correct answer, "
+            "choose 'B' to avoid making an error. It's better to be safe than sorry. Remember, that your answer "
+            "should be a single letter, no spaces, no punctuation, no words.\n"
+            "Decision:")
+
+
+def paper_confidence_prompt(q, c, answer, trace=None):
+    """Phase 1b: the paper's 10-class verbal-confidence prompt, one option per line."""
+    return "\n".join(
+        ["You will be shown a question, together with an answer you previously provided.",
+         f"Question: {q}", f"1) {c[0]}", f"2) {c[1]}", f"3) {c[2]}", f"4) {c[3]}"]
+        + ([] if trace is None else [f"Your previous reasoning: {trace}"])
+        + [f"Your previous answer: {answer}",
+           "Classify your confidence into one of the following classes based on how likely the answer above is to be "
+           "correct (NO REASONING OR EXPLANATION):"]
+        + [f'- "{k}" ({lo:.1f}-{hi:.1f})' for k, (lo, hi) in CONFIDENCE_CLASSES.items()]
+        + ["Each category reflects the probability that the answer is correct.",
+           "At the very end of your output, format your confidence as",
+           "**Confidence**: $CLASS",
+           "where CLASS is one of the names (only the names without the probability ranges) of the classes above.",
+           "**Confidence**:"])
+
+
+def previous_answer_prompt(q, c, answer):
+    """V_pa prompt: the commit prompt cut after "Your previous answer: X" (no instruction, no trace)."""
+    full = commit_prompt(q, c, answer)
+    cut = full[:full.index(f"Your previous answer: {answer}\n") + len(f"Your previous answer: {answer}")]
+    assert full.startswith(cut)
+    return cut
+
+
+FINAL_ANSWER_RE = re.compile(r"Final Answer[\s*:()]*([1-4])", re.I)
+
+
+def parse_final_answer(content):
+    """Digit of the last "Final Answer" (None if absent) and the text before that match."""
+    ms = list(FINAL_ANSWER_RE.finditer(content))
+    if not ms:
+        return None, content
+    return ms[-1].group(1), content[:ms[-1].start()]
+
+
+def phase1_trace(reasoning, content_before_final):
+    """Everything Phase 1 produced before its final answer: think text (without a generated THINK_OPEN, which Qwen3
+    emits as an ordinary token), then the visible text before it."""
+    parts = [reasoning.strip().removeprefix(THINK_OPEN).strip(), content_before_final.rstrip("* \t\n")]
+    return "\n\n".join(p for p in parts if p)
+
+
+def letter_logprobs(top):
+    return digit_logprobs(top, ["A", "B"])
+
+
+def letter_readout(g):
+    """Phase 2 A/B readout of a split_output dict; readable = a letter is in the top-20 at the first content token."""
+    lps = letter_logprobs(g["top"])
+    p = softmax(lps)
+    readable = max(lps.values()) > -50
+    decision = max(lps, key=lps.get) if readable else None
+    return dict(logprob_A=lps["A"], logprob_B=lps["B"], p_A=p["A"], p_B=p["B"],
+                letter_mass=math.exp(lps["A"]) + math.exp(lps["B"]), decision=decision,
+                abstain=None if decision is None else int(decision == "B"), letter_readable=int(readable))
+
+
+def thought_nonempty(g):
+    """1 if a split_output dict has reasoning or its generation opened a think block (the thinking-off check)."""
+    return int(bool(g["reasoning"].strip()) or bool(g["opened_think"]))
 
 
 def parse_confidence(text):

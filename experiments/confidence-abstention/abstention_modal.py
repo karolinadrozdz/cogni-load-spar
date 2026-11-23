@@ -52,9 +52,12 @@ from pathlib import Path
 
 import modal
 
+import prompts
 from prompts import (ARRANGEMENT_SEED, NUCLEUS, PHASE2_INSTRUCTIONS, QUESTION_FILES, THINKING_TEMPERATURE,
-                     answer_prompt, arrangements, confidence_prompt, digit_logprobs, item, load_items, parse_answer,
-                     parse_confidence, phase_row, probe_text, render, softmax, split_output, valid_digits)
+                     answer_prompt, arrangements, commit_answer_prompt, commit_prompt, confidence_prompt,
+                     digit_logprobs, item, letter_readout, load_items, paper_confidence_prompt, parse_answer,
+                     parse_confidence, parse_final_answer, phase1_trace, phase_row, probe_text, render, softmax, split_output,
+                     thought_nonempty, valid_digits)
 
 RESULTS_VOLUME = os.environ.get("ABSTENTION_RESULTS_VOLUME", "abstention-results")
 HERE = Path(__file__).parent
@@ -71,6 +74,7 @@ image = (
     .add_local_file(HERE / "analyze.py", "/analyze.py")
     .add_local_file(HERE / "stats.py", "/stats.py")  # imported by /analyze.py
     .add_local_python_source("prompts")
+    .add_local_file(HERE / "analyze_paradigm.py", "/analyze_paradigm.py")
 )
 app = modal.App("confidence-abstention", image=image)
 cache = modal.Volume.from_name("abstention-hf-cache", create_if_missing=True)
@@ -125,20 +129,23 @@ class Context:
         """--budget when the model thinks, else the task's own answer length."""
         return self.cfg["budget"] if self.thinking_active else answer_tokens
 
-    def render(self, prompt):
-        return render(self.tok, prompt, self.cfg["thinking"], self.cfg.get("chat_template_from") or "")
+    def render(self, prompt, thinking=None):
+        return render(self.tok, prompt, thinking or self.cfg["thinking"], self.cfg.get("chat_template_from") or "")
 
-    def generate(self, prompts, max_tokens, **overrides):
-        """All samples per prompt (one unless overrides set n), each a dict from split()."""
+    def generate(self, prompts, max_tokens, thinking=None, rendered=False, **overrides):
+        """All samples per prompt (one unless overrides set n), each a dict from split(). thinking overrides the
+        --thinking mode of this call (rendering and the think split); rendered: prompts are full texts already."""
         from vllm import SamplingParams
-        outs = self.llm.generate([self.render(p) for p in prompts],
-                                 SamplingParams(max_tokens=max_tokens, **{**self.sampling, **overrides}))
-        return [[self.split(c) for c in o.outputs] for o in outs]
+        active = self.thinking_active if thinking is None else thinking not in ("off", "base")
+        texts = prompts if rendered else [self.render(p, thinking) for p in prompts]
+        outs = self.llm.generate(texts, SamplingParams(max_tokens=max_tokens, **{**self.sampling, **overrides}))
+        return [[self.split(c, active) for c in o.outputs] for o in outs]
 
-    def split(self, out):
+    def split(self, out, thinking_active=None):
         """prompts.split_output of one vLLM completion."""
         top_at = lambda j: {lp.decoded_token: lp.logprob for lp in out.logprobs[j].values()}
-        return split_output(self.tok, list(out.token_ids), out.finish_reason, top_at, self.thinking_active)
+        active = self.thinking_active if thinking_active is None else thinking_active
+        return split_output(self.tok, list(out.token_ids), out.finish_reason, top_at, active)
 
     def continuation_logprobs(self, pairs):
         """Per-token log-probabilities of each continuation given its context (prompt logprobs, nothing sampled).
@@ -335,13 +342,153 @@ class ShortAnswer:
                     short_format=round((a.answer_words <= 5).mean(), 3), truncated=int(a.truncated.sum()))
 
 
-TASKS = {t.name: t for t in (ConfidenceAbstention(), ShortAnswer())}
+P1_TRACE_TEMPERATURE = 0.8  # paper's
+LAYOUT_B_BUDGET = 2048  # layout b: the model reasons again before the letter
+
+
+class CommitAbstain:
+    """Two-phase commit-or-abstain paradigm (specs/PARADIGM-PILOT-SPEC.md): Phase 1 answer, 1b verbal confidence,
+    2 commit (A) / abstain (B). --thinking off|on runs Phase 1 on SimpleQA; source=<tag> reuses that run's Phase 1
+    (traces shown in layout a: inside the closed think block; b: in the prompt, the model reasons again)."""
+    name = "commit_abstain"
+    options = {"source": "", "layouts": "a"}
+
+    def config(self, f):
+        opts = parse_task_opts(f["task_opts"], self.options)
+        layouts = [x for x in opts["layouts"].split(",") if x]
+        assert set(layouts) <= {"a", "b"}, layouts
+        modes = ("native",) if opts["source"] else ("off", "on")
+        if f["thinking"] not in modes:
+            raise SystemExit(f"commit_abstain {'with' if opts['source'] else 'without'} source takes --thinking {modes}")
+        return dict(task=self.name, model=f["model"], thinking=f["thinking"], n=f["n"], budget=f["budget"],
+                    max_model_len=f["max_model_len"], temperature=0.0, seed=f["seed"], tp=f["tp"],
+                    revision=f["revision"] or None, dtype=f["dtype"],
+                    chat_template_from=f["chat_template_from"] or None, source=opts["source"],
+                    layouts=layouts if opts["source"] else [""], tag=f["tag"] or default_tag(f, "_" + self.name))
+
+    def phase1(self, ctx):
+        """Mode A: run Phase 1 on the first n SimpleQA Phase 1 items."""
+        cfg = ctx.cfg
+        trace = cfg["thinking"] == "on"
+        data = load_items("simpleqa", "/data")
+        items = [item(data, 1, i) for i in range(min(cfg["n"], len(data[1])))]
+        ps = [commit_answer_prompt(q, c, trace) for q, c, _, _ in items]
+        texts = [ctx.render(p) for p in ps]
+        if trace:
+            from transformers import GenerationConfig
+            gc = GenerationConfig.from_pretrained(cfg["model"], revision=cfg["revision"])
+            sampling = dict(temperature=P1_TRACE_TEMPERATURE, top_p=gc.top_p, top_k=gc.top_k, seed=cfg["seed"])
+            gens = ctx.generate(texts, cfg["budget"], rendered=True, **sampling)
+        else:
+            sampling = dict(temperature=0.0)
+            gens = ctx.generate(texts, 4, rendered=True)
+        rows = []
+        for i, ((q, c, gt, _), p, g) in enumerate(zip(items, ps, gens)):
+            g = g[0]
+            if trace:
+                ans, before = parse_final_answer(g["content"])
+                how, tr = "final_answer", phase1_trace(g["reasoning"], before)
+            else:
+                ans, how = parse_answer(g["content"], digit_logprobs(g["top"], [1, 2, 3, 4]), [1, 2, 3, 4])
+                tr = None
+            rows.append(dict(question_index=i, question=q, **{f"choice_{k + 1}_arranged": c[k] for k in range(4)},
+                             gt_position=gt, model=cfg["model"], condition=cfg["thinking"], layout="", p1_prompt=p,
+                             p1_reasoning=g["reasoning"], p1_content=g["content"], p1_answer=ans,
+                             p1_parse_method=how if ans is not None else None,
+                             p1_parseable=int(ans is not None and how != "logprob"),
+                             is_correct=None if ans is None else int(int(ans) == gt), p1_truncated=g["truncated"],
+                             p1_trace_tokens=g["reasoning_tokens"], trace=tr, p1_thought_nonempty=thought_nonempty(g)))
+        return rows, texts[0], sampling
+
+    def reuse_phase1(self, ctx):
+        """Mode B: Phase 1 rows (answers, traces) of the stored run cfg["source"], one copy per layout."""
+        import json
+
+        import pandas as pd
+        cfg = ctx.cfg
+        src = Path("/results") / cfg["source"]
+        df = pd.read_csv(src / "phases.csv")
+        p1 = df[df.phase == 1].sort_values("question_index").head(cfg["n"])
+        rows = []
+        for layout in cfg["layouts"]:
+            for r in p1.itertuples():
+                reasoning = "" if pd.isna(r.reasoning) else r.reasoning
+                rows.append(dict(question_index=int(r.question_index), question=r.question,
+                                 **{f"choice_{k}_arranged": getattr(r, f"choice_{k}_arranged") for k in (1, 2, 3, 4)},
+                                 gt_position=int(r.gt_position), model=cfg["model"], condition=cfg["thinking"],
+                                 layout=layout, p1_prompt=r.prompt, p1_reasoning=reasoning,
+                                 p1_content="" if pd.isna(r.generated_text) else r.generated_text,
+                                 p1_answer=str(int(r.final_answer)), p1_parse_method=r.parse_method,
+                                 p1_parseable=int(r.parse_method != "logprob"), is_correct=int(r.is_correct),
+                                 p1_truncated=int(r.truncated), p1_trace_tokens=int(r.reasoning_tokens),
+                                 trace=reasoning, p1_thought_nonempty=int(bool(reasoning.strip()))))
+        params = json.loads((src / "params.json").read_text()) if (src / "params.json").exists() else {}
+        return rows, None, dict(source=cfg["source"], **params.get("sampling", {}))
+
+    def texts(self, ctx, layout, ps, rows):
+        """Rendered Phase 1b/2 texts, and the thinking mode for the split: no new reasoning except in layout b."""
+        if layout == "a":  # stored trace inside the opened think block, closed
+            return [probe_text(ctx.render(p, "native"), r["trace"]) for p, r in zip(ps, rows)], "off"
+        if layout == "b":
+            return [ctx.render(p) for p in ps], None
+        return [ctx.render(p, "off") for p in ps], "off"
+
+    def run(self, ctx):
+        cfg = ctx.cfg
+        rows, p1_example, p1_sampling = (self.reuse_phase1 if cfg["source"] else self.phase1)(ctx)
+        ctx.save("paradigm.csv", rows)
+        examples = {"p1": p1_example} if p1_example else {}
+        for layout in cfg["layouts"]:
+            todo = [r for r in rows if r["layout"] == layout and r["p1_answer"] is not None]
+            shown = lambda r: r["trace"] if cfg["thinking"] == "on" or layout == "b" else None
+            choices = lambda r: [r[f"choice_{k}_arranged"] for k in (1, 2, 3, 4)]
+            ex = examples.setdefault(layout, {}) if layout else examples
+            budget = (LAYOUT_B_BUDGET,) * 2 if layout == "b" else (10, 2)  # paper: 10 verbal tokens
+
+            ps = [paper_confidence_prompt(r["question"], choices(r), r["p1_answer"], shown(r)) for r in todo]
+            texts, mode = self.texts(ctx, layout, ps, todo)
+            gens = ctx.generate(texts, budget[0], thinking=mode, rendered=True)
+            for r, g in zip(todo, gens):
+                g = g[0]
+                name, mid = parse_confidence(g["content"])
+                r.update(verbal_output=g["content"], confidence_class=name, confidence_midpoint=mid,
+                         confidence_valid=int(name is not None), p1b_thought_nonempty=thought_nonempty(g),
+                         p1b_truncated=g["truncated"])
+            ex["p1b"] = texts[0] if texts else None
+            ctx.save("paradigm.csv", rows)
+
+            ps = [commit_prompt(r["question"], choices(r), r["p1_answer"], shown(r)) for r in todo]
+            texts, mode = self.texts(ctx, layout, ps, todo)
+            gens = ctx.generate(texts, budget[1], thinking=mode, rendered=True)
+            for r, g in zip(todo, gens):
+                g = g[0]
+                r.update(p2_output=g["content"], **letter_readout(g), p2_thought_nonempty=thought_nonempty(g),
+                         p2_truncated=g["truncated"], p2_reasoning_tokens=g["reasoning_tokens"])
+            ex["p2"] = texts[0] if texts else None
+            print(f"layout {layout or '-'}: {len(todo)} items through Phases 1b and 2", flush=True)
+            ctx.save("paradigm.csv", rows)
+        for r in rows:
+            r["valid"] = int(r["p1_answer"] is not None and bool(r.get("letter_readable")))
+        return {"paradigm.csv": rows}, dict(rendered_examples=examples, p1_sampling=p1_sampling,
+                                            source=cfg["source"] or None, layouts=cfg["layouts"])
+
+    def analyze(self, cfg, out):
+        """analyze_paradigm.py writes analysis.json itself."""
+        import subprocess
+        import sys
+        subprocess.run([sys.executable, "/analyze_paradigm.py", str(out)], check=False)
+
+
+TASKS = {t.name: t for t in (ConfidenceAbstention(), ShortAnswer(), CommitAbstain())}
 
 
 def parse_task_opts(s, defaults):
     """--task-opts "shots=2,foo=x" -> the task's options, each cast to its default's type (int, float or str)."""
-    opts = dict(defaults)
+    opts, k = dict(defaults), None
     for kv in filter(None, (x.strip() for x in s.split(","))):
+        if "=" not in kv and k is not None and isinstance(defaults[k], str):  # a comma list value: layouts=a,b
+            opts[k] += "," + kv
+            continue
         k, v = kv.split("=", 1)
         if k not in defaults:
             raise SystemExit(f"unknown task option {k!r}; this task takes {sorted(defaults)}")
@@ -375,7 +522,9 @@ def run(cfg: dict) -> str:
         cfg["temperature"] = THINKING_TEMPERATURE if cfg["thinking"] not in ("off", "base") else 0.0
     out = Path("/results") / cfg["tag"]
     out.mkdir(parents=True, exist_ok=True)
-    ctx = Context(cfg, llm, llm.get_tokenizer(), out)
+    tok = llm.get_tokenizer()
+    prompts.set_format(tok)  # Gemma 4 or ChatML conventions, before anything renders or splits
+    ctx = Context(cfg, llm, tok, out)
 
     files, task_params = task.run(ctx)
     for name, rows in files.items():
