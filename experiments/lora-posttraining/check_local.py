@@ -76,5 +76,49 @@ def main():
     print("check_local ok")
 
 
+def check_resume():
+    """A run interrupted after step 2 and restarted ends with the same adapter as an uninterrupted run, and
+    stop_after stops at that step's validation."""
+    import torch
+    from safetensors.torch import load_file
+    from transformers import AutoTokenizer
+    data_rows = rows()
+    tok = AutoTokenizer.from_pretrained(TINY)
+    lt.HP.update(eval_every=2, max_ckpts=2, max_seq_len=256, grad_accum=2, pilot_val=4, resume_every=1)
+    data = lt.condition_data("dpo_standard", data_rows, tok, 40)
+    out = Path(tempfile.mkdtemp())
+    run = lambda d, **kw: lt.train("dpo_standard", TINY, data, out / d, device="cpu", max_steps=4, log=lambda s: None, **kw)
+
+    run("full")
+
+    class Crash(Exception):
+        pass
+    saves = {"n": 0}
+
+    def crash_after_step2():
+        saves["n"] += 1
+        h = out / "cut" / "resume" / "state.pt"
+        if h.exists() and torch.load(h, weights_only=False)["step"] == 3:
+            raise Crash
+    try:
+        run("cut", save_fn=crash_after_step2)
+    except Crash:
+        pass
+    assert not (out / "cut" / "adapter").exists()
+    run("cut")  # restarts from the step-3 resume state
+    a = load_file(str(out / "full" / "adapter" / "adapter_model.safetensors"))
+    b = load_file(str(out / "cut" / "adapter" / "adapter_model.safetensors"))
+    diff = max((a[k] - b[k]).abs().max().item() for k in a)
+    ha = json.loads((out / "full" / "history.json").read_text())
+    hb = json.loads((out / "cut" / "history.json").read_text())
+    print(f"resume: max adapter diff {diff:.2e}; val full {ha['history']['val']} / resumed {hb['history']['val']}")
+    assert diff < 1e-5 and ha["history"]["val"] == hb["history"]["val"] and hb["steps_done"] == 4
+
+    run("stop", stop_after=2)
+    hs = json.loads((out / "stop" / "history.json").read_text())
+    assert hs["steps_done"] == 2 and hs["best_step"] == 2, hs
+    print("stop_after ok: stopped at step 2, adapter = step-2 checkpoint")
+
+
 if __name__ == "__main__":
-    main()
+    check_resume() if sys.argv[1:] == ["resume"] else main()

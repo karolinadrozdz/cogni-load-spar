@@ -3,6 +3,8 @@
     modal run lora_modal.py::prepare                                  # CPU: dataset -> per-condition train/test JSON
     modal run --detach lora_modal.py::train --cond dpo_standard --max-steps 30   # cost pilot (~30 optimizer steps)
     modal run --detach lora_modal.py::train --cond dpo_standard       # full condition (1 epoch, 4,500 pairs)
+    modal run --detach lora_modal.py::train --cond dpo_standard --stop-after 400   # same adapter, ~20 min less:
+        # their rule keeps the best of the step-200/400 validations, so steps 401-562 never reach the adapter
     modal run --detach lora_modal.py::merge --cond dpo_standard       # adapter + base -> bf16 model in the HF cache
     modal volume get lora-posttraining runs/<cond>/history.json .
 
@@ -64,9 +66,10 @@ def prepare(conds: str = ",".join(["dpo_standard", "dpo_no_ref", "dpo_shuffled",
     print(prepare_data.remote([c.strip() for c in conds.split(",")]))
 
 
+# retries + lora_train's resume state: a preempted or crashed container restarts from its last saved step
 @app.function(volumes={"/cache": cache, "/runs": runs}, secrets=[hf_secret], gpu=GPUS, memory=131072,
-              timeout=10 * 3600)
-def train_fn(cond: str, max_steps: int = 0) -> str:
+              timeout=10 * 3600, retries=modal.Retries(max_retries=3, initial_delay=30.0))
+def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0) -> str:
     import lora_train as lt
     tag = cond if not max_steps else f"{cond}-pilot{max_steps}"
     out = Path("/runs/runs") / tag
@@ -80,7 +83,7 @@ def train_fn(cond: str, max_steps: int = 0) -> str:
 
     data = json.loads(Path(f"/runs/data/{cond}.json").read_text())
     timing = lt.train(cond, lt.model_for(cond), data, out, device="cuda", max_steps=max_steps or None,
-                      log=log, save_fn=runs.commit)
+                      log=log, save_fn=runs.commit, stop_after=stop_after or None)
     import torch
     timing["gpu"] = torch.cuda.get_device_name()
     (out / "timing.json").write_text(json.dumps(timing, indent=2))
@@ -89,10 +92,10 @@ def train_fn(cond: str, max_steps: int = 0) -> str:
 
 
 @app.local_entrypoint()
-def train(cond: str, max_steps: int = 0):
+def train(cond: str, max_steps: int = 0, stop_after: int = 0):
     import lora_train as lt
     assert cond in lt.CONDITIONS, f"--cond must be one of {sorted(lt.CONDITIONS)}"
-    call = train_fn.spawn(cond, max_steps)  # spawn, don't wait: a client crash must not cancel the run
+    call = train_fn.spawn(cond, max_steps, stop_after)  # spawn, don't wait: a client crash must not cancel the run
     print(f"spawned {cond}{f' (pilot, {max_steps} steps)' if max_steps else ''}: {call.object_id}")
 
 

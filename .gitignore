@@ -12,3 +12,7 @@ results/
 
 # Modal client output (local paths, app ids)
 experiments/confidence-abstention/logs/
+
+# LoRA adapters downloaded from Modal (~1 GB each)
+experiments/lora-posttraining/adapters_local/
+experiments/lora-posttraining/logs/

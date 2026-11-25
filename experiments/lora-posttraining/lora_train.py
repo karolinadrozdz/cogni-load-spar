@@ -45,7 +45,7 @@ DATASET = "allenai/Dolci-Instruct-DPO"
 
 HP = dict(n_pairs=5000, lora_rank=64, lora_alpha=128, lr=1e-5, epochs=1, batch_size=1, grad_accum=8,
           max_seq_len=2048, beta=0.1, margin=1.0, warmup_max=50, eval_every=200, patience=10, max_ckpts=5,
-          clip=1.0, seed=42, ref_batch=4, pilot_val=40)
+          clip=1.0, seed=42, ref_batch=4, pilot_val=40, resume_every=100)
 
 
 def model_for(cond):
@@ -167,7 +167,8 @@ def kl_on_response(policy_logits, ref_logits, labels):
 
 # ---- training ----------------------------------------------------------------------------------------------------
 
-def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=print, save_fn=lambda: None):
+def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=print, save_fn=lambda: None,
+          stop_after=None):
     """Train one condition; writes <out_dir>/adapter (best-validation checkpoint), history.json and timing."""
     import torch
     import torch.nn.functional as F
@@ -204,11 +205,12 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
         val_ex = val_ex[:hp["pilot_val"]]
     dev = lambda t: t.to(model.device if device == "cuda" else device)
 
-    def batches(examples, size, shuffle):
-        order = list(range(len(examples)))
-        if shuffle:
-            order = torch.randperm(len(examples)).tolist()
-        for i in range(0, len(order), size):
+    def batches(examples, size, shuffle=False, order=None, start=0):
+        """Batches of `examples` in `order` (default: file order, or a fresh permutation if shuffle), from position
+        `start` (resume)."""
+        if order is None:
+            order = torch.randperm(len(examples)).tolist() if shuffle else list(range(len(examples)))
+        for i in range(start, len(order), size):
             idx = order[i:i + size]
             if pairs:
                 c = [enc(examples[k], "chosen") for k in idx]
@@ -237,7 +239,11 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
     # inline in its own batch, as theirs does.
     ref = {}
     timing = {}
-    if loss_kind == "dpo":
+    ref_path = out_dir / "ref_logprobs.json"
+    if loss_kind == "dpo" and ref_path.exists():  # resume: the reference pass is deterministic, reuse it
+        ref = {int(k): tuple(v) for k, v in json.loads(ref_path.read_text()).items()}
+        log(f"[{cond}] loaded {len(ref)} cached reference log-probs")
+    elif loss_kind == "dpo":
         t0 = time.time()
         model.eval()
         for idx, b in batches(train_ex, hp["batch_size"], shuffle=False):
@@ -247,6 +253,8 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
             for j, k in enumerate(idx):
                 ref[k] = (rc[j].item(), rr[j].item())
         timing["ref_seconds"] = time.time() - t0
+        ref_path.write_text(json.dumps(ref))
+        save_fn()
         log(f"[{cond}] reference log-probs for {len(ref)} training pairs in {timing['ref_seconds']:.0f}s")
 
     def loss_fn(split, idx, b):
@@ -295,50 +303,81 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
     total_steps = len(train_ex) * hp["epochs"] // hp["grad_accum"]
     scheduler = get_linear_schedule_with_warmup(optimizer, num_warmup_steps=min(hp["warmup_max"], total_steps // 10),
                                                 num_training_steps=total_steps)
-    t0 = time.time()
-    history = dict(val=[(0, val_loss())], train=[])
-    timing["val_seconds_each"] = time.time() - t0
-    best = history["val"][0][1]
-    log(f"[{cond}] step 0/{total_steps}: val {best:.4f} ({timing['val_seconds_each']:.0f}s per validation)")
-    ckpts, patience, step, running = [], 0, 0, 0.0
+    # resume state: written every `resume_every` optimizer steps and at each validation, so a preempted container
+    # restarts from there (adapter, optimizer, scheduler, data order and position, loss history, checkpoint list)
+    resume_dir = out_dir / "resume"
     ckpt_dir = out_dir / "checkpoints"
+    if (resume_dir / "state.pt").exists():
+        from peft import set_peft_model_state_dict
+        from safetensors.torch import load_file
+        st = torch.load(resume_dir / "state.pt", map_location="cpu", weights_only=False)
+        set_peft_model_state_dict(model, load_file(str(resume_dir / "adapter" / "adapter_model.safetensors")))
+        optimizer.load_state_dict(st["optimizer"])
+        scheduler.load_state_dict(st["scheduler"])
+        torch.set_rng_state(st["rng"])
+        order, step, running, history = st["order"], st["step"], st["running"], st["history"]
+        best, patience, timing = st["best"], st["patience"], st["timing"]
+        ckpts = [(v, s, Path(d)) for v, s, d in st["ckpts"]]
+        log(f"[{cond}] resumed at step {step}/{total_steps}")
+    else:
+        t0 = time.time()
+        history = dict(val=[(0, val_loss())], train=[])
+        timing["val_seconds_each"] = time.time() - t0
+        best = history["val"][0][1]
+        log(f"[{cond}] step 0/{total_steps}: val {best:.4f} ({timing['val_seconds_each']:.0f}s per validation)")
+        ckpts, patience, step, running = [], 0, 0, 0.0
+        order = torch.randperm(len(train_ex)).tolist()  # the one epoch's data order (their DataLoader shuffle)
+
+    def save_resume():
+        import shutil
+        tmp = out_dir / "resume_tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        model.save_pretrained(tmp / "adapter")
+        torch.save(dict(optimizer=optimizer.state_dict(), scheduler=scheduler.state_dict(), rng=torch.get_rng_state(),
+                        order=order, step=step, running=running, history=history, best=best, patience=patience,
+                        timing=timing, ckpts=[(v, s, str(d)) for v, s, d in ckpts]), tmp / "state.pt")
+        shutil.rmtree(resume_dir, ignore_errors=True)
+        tmp.rename(resume_dir)
+        save_fn()
+
     model.train()
-    t_train = time.time()
-    stop = False
-    for _ in range(hp["epochs"]):
-        for i, (idx, b) in enumerate(batches(train_ex, hp["batch_size"], shuffle=True)):
-            loss = loss_fn("train", idx, b) / hp["grad_accum"]
-            loss.backward()
-            running += loss.item()
-            if (i + 1) % hp["grad_accum"]:
-                continue
-            torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], hp["clip"])
-            optimizer.step()
-            scheduler.step()
-            optimizer.zero_grad()
-            step += 1
-            if step % 10 == 0:
-                rate = (time.time() - t_train) / (step * hp["grad_accum"])
-                log(f"[{cond}] step {step}/{total_steps}, {rate:.2f}s per training example")
-            if step % hp["eval_every"] == 0:
-                v = val_loss()
-                history["train"].append((step, running / hp["eval_every"]))
-                history["val"].append((step, v))
-                running = 0.0
-                patience = 0 if v < best else patience + 1
-                best = min(best, v)
-                if len(ckpts) < hp["max_ckpts"] or v < ckpts[-1][0]:
-                    d = ckpt_dir / f"step_{step}"
-                    model.save_pretrained(d)
-                    ckpts = sorted(ckpts + [(v, step, d)])[:hp["max_ckpts"]]
-                log(f"[{cond}] step {step}: train {history['train'][-1][1]:.4f}, val {v:.4f}")
-                save_fn()
-                if patience >= hp["patience"]:
-                    stop = True
-                    break
+    t_train, step0 = time.time(), step
+    stop = step >= total_steps or (stop_after and step >= stop_after)
+    assert hp["epochs"] == 1, "resume tracks one epoch's data order"
+    for i, (idx, b) in enumerate(batches(train_ex, hp["batch_size"], order=order, start=step * hp["grad_accum"])):
         if stop:
             break
-    timing["train_seconds"] = time.time() - t_train
+        loss = loss_fn("train", idx, b) / hp["grad_accum"]
+        loss.backward()
+        running += loss.item()
+        if (i + 1) % hp["grad_accum"]:
+            continue
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], hp["clip"])
+        optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad()
+        step += 1
+        if step % 10 == 0:
+            rate = (time.time() - t_train) / ((step - step0) * hp["grad_accum"])
+            log(f"[{cond}] step {step}/{total_steps}, {rate:.2f}s per training example")
+        if step % hp["eval_every"] == 0:
+            v = val_loss()
+            history["train"].append((step, running / hp["eval_every"]))
+            history["val"].append((step, v))
+            running = 0.0
+            patience = 0 if v < best else patience + 1
+            best = min(best, v)
+            if len(ckpts) < hp["max_ckpts"] or v < ckpts[-1][0]:
+                d = ckpt_dir / f"step_{step}"
+                model.save_pretrained(d)
+                ckpts = sorted(ckpts + [(v, step, d)])[:hp["max_ckpts"]]
+            log(f"[{cond}] step {step}: train {history['train'][-1][1]:.4f}, val {v:.4f}")
+            stop = patience >= hp["patience"] or bool(stop_after and step >= stop_after)
+            if not stop:
+                save_resume()
+        elif step % hp["resume_every"] == 0:
+            save_resume()
+    timing["train_seconds"] = timing.get("train_seconds", 0) + time.time() - t_train
     timing["train_examples"] = step * hp["grad_accum"]
 
     # best validation checkpoint (their rule: among saved checkpoints; the final step is not evaluated)
@@ -354,6 +393,6 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
     (out_dir / "history.json").write_text(json.dumps(dict(
         condition=cond, model=model_path, hp=hp, loss=loss_kind, kl_lambda=kl_lambda, n_train=len(train_ex),
         n_val=len(val_ex), total_steps=total_steps, steps_done=step, best_step=best_step, history=history,
-        timing=timing, max_steps=max_steps), indent=2, default=str))
+        timing=timing, max_steps=max_steps, stop_after=stop_after), indent=2, default=str))
     save_fn()
     return timing
