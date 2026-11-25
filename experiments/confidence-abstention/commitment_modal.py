@@ -60,7 +60,7 @@ def run(cfg: dict) -> str:
     from vllm import LLM
 
     am.results = results
-    task = am.load_task(cfg["task"])
+    task = am.load_task(cfg.get("task", "confidence_abstention"))  # confidence_abstention configs carry no "task" key
     llm = LLM(model=cfg["model"], revision=cfg["revision"], tokenizer_revision=cfg["revision"], dtype=cfg["dtype"],
               tensor_parallel_size=cfg["tp"], max_model_len=cfg["max_model_len"],
               gpu_memory_utilization=0.92, enable_prefix_caching=True, seed=cfg["seed"])
@@ -94,7 +94,9 @@ def run(cfg: dict) -> str:
 def main(model: str, thinking: str = "off", n: int = 1000, gpu: str = "H200", budget: int = 4096,
          max_model_len: int = 8192, temperature: float = -1.0, seed: int = 42, tag: str = "",
          revision: str = "", questions: str = "popqa", dtype: str = "auto", task: str = "commitment",
-         task_opts: str = ""):
+         task_opts: str = "", phases: str = "0,1,2", phase2_prompt: str = "paper", k_samples: int = 1,
+         base_phase2_verbal: bool = False):
+    # phases / phase2_prompt / k_samples / base_phase2_verbal: confidence_abstention's flags (abstention_modal.main)
     if thinking == "off" and "think" in model.lower():
         raise SystemExit("Think checkpoints run with --thinking native (no trace: an empty think block is prefilled)")
     if "Instruct-SFT" in model or "Instruct-DPO" in model:
