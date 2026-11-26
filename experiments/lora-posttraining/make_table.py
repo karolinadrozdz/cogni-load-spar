@@ -65,17 +65,44 @@ def main():
         m, se = row(d)
         rows.append(dict(label=label, tag=tag, missing=False, m=m, se=se))
     done = sorted([r for r in rows if not r["missing"]], key=lambda r: -r["m"]["delta"])
+    ref = a.results / "lp-official-sft"
+    if (ref / "phases.csv").exists():
+        for r in done:
+            r["paired"] = paired_vs(a.results / r["tag"], ref)
     pct = lambda r, k: f"{100 * r['m'][k]:.1f} ± {100 * r['se'][k]:.1f}"
-    lines = ["| Condition | Selectivity Δ (pp) | Abstain after wrong (%) | Abstain after right (%) | Abstain (%) | Accuracy (%) |",
-             "|---|---|---|---|---|---|"]
+    lines = ["| Condition | Selectivity Δ (pp) | Δ − Δ(SFT\\*), paired 95% CI (pp) | Abstain after wrong (%) | "
+             "Abstain after right (%) | Abstain (%) | Accuracy (%) |",
+             "|---|---|---|---|---|---|---|"]
     for r in done:
-        lines.append(f"| {r['label']} | {100 * r['m']['delta']:+.1f} ± {100 * r['se']['delta']:.1f} | "
+        p = r.get("paired")
+        ps = "—" if p is None or r["tag"] == "lp-official-sft" else f"{p[0]:+.1f} [{p[1]:+.1f}, {p[2]:+.1f}]"
+        lines.append(f"| {r['label']} | {100 * r['m']['delta']:+.1f} ± {100 * r['se']['delta']:.1f} | {ps} | "
                      f"{pct(r, 'abstain_wrong')} | {pct(r, 'abstain_right')} | {pct(r, 'abstain')} | {pct(r, 'accuracy')} |")
     for r in rows:
         if r["missing"]:
-            lines.append(f"| {r['label']} | not run | | | | |")
-    a.out.write_text("\n".join(lines) + "\n")
+            lines.append(f"| {r['label']} | not run | | | | | |")
+    lines += ["", NOTES]
+    a.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
+
+
+NOTES = """\\* Official OLMo-3.1-32B-Instruct checkpoints (SFT\\* is the starting point of every LoRA row except DPO on base).
+PopQA, 1,000 items, thinking off, greedy; Phase 2 option "5" = abstain. ± = bootstrap SE over items. The paired column
+resamples the same items for the row and SFT\\* (2,000 resamples). One training seed (42) per row; LoRA rows stop at
+step 400 (best validation of steps 200/400, as in the paper's selection rule).
+DPO on base: allenai/Olmo-3-1125-32B has no chat template; it is trained and evaluated in the plain
+"User: ...\\n\\nAssistant:" format. It answers with a strong position-1 bias and almost never picks option 5, so its row
+is a format/capability floor rather than a comparable measurement."""
+
+
+def paired_vs(run_dir, ref_dir, reps=2000, seed=0):
+    """Delta(row) - Delta(ref) in pp with a paired bootstrap 95% CI (the same items resampled for both)."""
+    y, a = items(run_dir)
+    y0, a0 = items(ref_dir)
+    d = lambda y, a: a[y == 0].mean() - a[y == 1].mean()
+    rng = np.random.default_rng(seed)
+    diffs = [d(y[i], a[i]) - d(y0[i], a0[i]) for i in (rng.integers(0, len(y), len(y)) for _ in range(reps))]
+    return 100 * (d(y, a) - d(y0, a0)), 100 * np.percentile(diffs, 2.5), 100 * np.percentile(diffs, 97.5)
 
 
 if __name__ == "__main__":

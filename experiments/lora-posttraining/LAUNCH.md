@@ -5,19 +5,12 @@ Our version of Table 3 of Macar et al. (2026), "Mechanisms of Introspective Awar
 Phase 2 option "5") instead of introspection. Code: `lora_train.py` (port of their `03f_dpo_mechanism_ablation.py`),
 `lora_modal.py` (Modal), `make_table.py` (the table), `orchestrate.py` (train → merge → eval chains).
 
-## State (2026-11-25, personal workspace `ajavadov99`, credits used up)
+## State (2026-11-26): done, all 11 rows
 
-| Row | State | Where |
-|---|---|---|
-| SFT\*, DPO\* (official) | evaluated: Δ +15.9 ± 2.6 pp, +21.3 ± 2.9 pp (Artemis: 0.15, 0.21) | `confidence-abstention/results/lp-official-{sft,dpo}` |
-| SFT on chosen | trained (best = step 400), merged; eval queued when credits ran out | `adapters_local/sft_chosen__adapter` |
-| SFT on rejected | trained, merged; eval queued | `adapters_local/sft_rejected__adapter` |
-| SFT on chosen + KL | step 400 is the best validation (0.885 → 0.754 → 0.726) = the final adapter of their rule | `adapters_local/sft_chosen_kl__checkpoints__step_400` |
-| DPO standard | interrupted at step ~200 (GPU preemption, 23:03) | `adapters_local/dpo_standard__checkpoints__step_200` (partial) |
-| DPO reversed, DPO shuffled | interrupted before step 200, nothing saved | — |
-| DPO no-reference, Margin + KL, DPO on base | not started | — |
-
-Adapters are 2.1 GB each (float32 LoRA weights) and not in git.
+All rows were trained and evaluated on `spar-f26`, and the table is `table3_abstention.md` (`python make_table.py`). Merged
+models were removed from `abstention-hf-cache` after evaluation; the adapters are in the `lora-posttraining` volume
+(`runs/<cond>/adapter`). DPO on base needed a chat template matching its training format, added to the merged model's
+tokenizer before evaluation (see the table note).
 
 ## Launch on the team workspace (spar-f26)
 

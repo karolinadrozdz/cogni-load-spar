@@ -1,6 +1,7 @@
 """Chain train -> merge -> abstention eval for each condition, one thread per condition (local; Modal does the work).
 
-    python orchestrate.py dpo_standard=fc-... sft_chosen=fc-...     # the training calls' ids (logs/train-<cond>.log)
+    python orchestrate.py dpo_standard=fc-... sft_chosen=-     # training call ids (logs/train-<cond>.log); "-" = adapter
+                                                                # already on the volume, start at the merge
 
 Prints one line per stage transition. The eval is Artemis's confidence_abstention on PopQA, thinking off, the same
 flags as her Instruct sweep, on the merged model /cache/merged/<cond>; its tag is lp-<cond>.
@@ -48,9 +49,19 @@ def wait(fc):
     return modal.FunctionCall.from_id(fc).get()
 
 
+def drop_merged(cond):
+    """The merged model (~64 GB) sits in the shared abstention-hf-cache volume; remove it once evaluated. The adapter
+    stays in lora-posttraining/runs/<cond>/adapter, so merging again is one call."""
+    out = subprocess.run([MODAL, "volume", "rm", "-r", "abstention-hf-cache", f"merged/{cond}"], env=ENV,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    say(f"{cond}: merged model removed" if out.returncode == 0 else f"{cond}: could not remove merged/{cond}: "
+        f"{(out.stdout + out.stderr)[-200:]}")
+
+
 def chain(cond, train_fc):
     try:
-        wait(train_fc)
+        if train_fc != "-":  # "-": the adapter is already in runs/<cond>/adapter (uploaded), start at the merge
+            wait(train_fc)
         say(f"{cond}: TRAINED")
         merge_fc = spawn(["lora_modal.py::merge", "--cond", cond], HERE, f"merge-{cond}.log")
         wait(merge_fc)
@@ -60,6 +71,7 @@ def chain(cond, train_fc):
                          "--tag", f"lp-{cond}"], CA, f"eval-{cond}.log")
         wait(eval_fc)
         say(f"{cond}: EVALUATED (lp-{cond})")
+        drop_merged(cond)
     except Exception as e:
         say(f"{cond}: FAILED {type(e).__name__}: {str(e)[:300]}")
 
