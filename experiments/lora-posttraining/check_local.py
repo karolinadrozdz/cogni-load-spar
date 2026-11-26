@@ -120,5 +120,36 @@ def check_resume():
     print("stop_after ok: stopped at step 2, adapter = step-2 checkpoint")
 
 
+
+
+def check_toy():
+    """The trivial DPO task on a tiny model: toy_sure must move toward " Sure! ", toy_sure_reversed toward " Okay. ",
+    both on held-out log-probs (reward accuracy) and in greedy generations; snapshots are written every 10 steps."""
+    import json as _j
+    from transformers import AutoTokenizer
+    data_rows = [r for off in (0, 100, 200, 300) for r in json.load(urllib.request.urlopen(
+        f"https://datasets-server.huggingface.co/rows?dataset={lt.DATASET}&config=default&split=train&offset={off}&length=100"))["rows"]]
+    data_rows = [r["row"] for r in data_rows]
+    tok = AutoTokenizer.from_pretrained(TINY)
+    lt.HP.update(eval_every=20, max_ckpts=2, max_seq_len=192, grad_accum=8, pilot_val=8, lr=1e-4)
+    out = Path(tempfile.mkdtemp())
+    res = {}
+    for cond in ["toy_sure", "toy_sure_reversed"]:
+        data = lt.condition_data(cond, data_rows, tok, 400)
+        e = data["test"][0]
+        print(cond, "chosen starts", repr(e["chosen"][:12]), "| rejected starts", repr(e["rejected"][:12]))
+        lt.train(cond, TINY, data, out / cond, device="cpu", max_steps=40, log=lambda s: None, save_every=10)
+        snaps = [(0, None)] + [(s, out / cond / "snapshots" / f"step_{s}") for s in (10, 20, 30, 40)]
+        d = lt.diagnose(cond, TINY, data, snaps, n_pairs=20, n_gen=8, gen_tokens=6, device="cpu", log=print)
+        res[cond] = d
+        last = d["snapshots"][-1]
+        opener = lt.TOY_OPENERS[0 if cond == "toy_sure" else 1].strip().split()[0]
+        hits = sum(g.strip().startswith(opener) for g in last["gens"])
+        print(f"{cond}: reward_acc {d['snapshots'][0]['reward_acc']:.2f} -> {last['reward_acc']:.2f}; "
+              f"generations starting with {opener!r}: {hits}/{len(last['gens'])}; e.g. {last['gens'][:3]}")
+        assert last["reward_acc"] > 0.9 and last["margin"] > d["snapshots"][0]["margin"], last
+    print("check_toy ok")
+
+
 if __name__ == "__main__":
-    check_resume() if sys.argv[1:] == ["resume"] else main()
+    {"resume": check_resume, "toy": check_toy}.get((sys.argv[1:] or [""])[0], main)()

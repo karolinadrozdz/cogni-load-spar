@@ -58,31 +58,60 @@ def drop_merged(cond):
         f"{(out.stdout + out.stderr)[-200:]}")
 
 
-def chain(run, train_fc):
-    """run: a condition, or <condition>-s<seed> for a run trained with --seed."""
-    cond = run.split("-s")[0]
+def merge_eval(cond, run, step=0):
+    """Merge (the final adapter, or snapshot `step`), evaluate as lp-<name>, remove the merged model."""
+    name = f"{run}-step{step}" if step else run
+    args = ["lora_modal.py::merge", "--cond", cond, "--run", run] + (["--step", str(step)] if step else [])
+    wait(spawn(args, HERE, f"merge-{name}.log"))
+    say(f"{name}: MERGED")
+    wait(spawn(["commitment_modal.py::main", "--task", "confidence_abstention", "--model", f"/cache/merged/{name}",
+                "--thinking", "off", "--questions", "popqa", "--gpu", "B200,H200", "--tag", f"lp-{name}"],
+               CA, f"eval-{name}.log"))
+    say(f"{name}: EVALUATED (lp-{name})")
+    drop_merged(name)
+
+
+def chain(run, train_fc, steps=("final",)):
+    """run: runs/<run> on the lora-posttraining volume, <condition>[-n<pairs>][-s<seed>]; steps: snapshot steps to
+    evaluate after training, "final" = the best-validation adapter. Steps run in parallel threads."""
+    cond = run.split("-")[0]
     try:
-        if train_fc != "-":  # "-": the adapter is already in runs/<cond>/adapter (uploaded), start at the merge
+        if train_fc != "-":  # "-": the adapter is already in runs/<run>/adapter (uploaded), start at the merge
             wait(train_fc)
         say(f"{run}: TRAINED")
-        merge_fc = spawn(["lora_modal.py::merge", "--cond", cond, "--run", run], HERE, f"merge-{run}.log")
-        wait(merge_fc)
-        say(f"{run}: MERGED")
-        eval_fc = spawn(["commitment_modal.py::main", "--task", "confidence_abstention", "--model",
-                         f"/cache/merged/{run}", "--thinking", "off", "--questions", "popqa", "--gpu", "B200,H200",
-                         "--tag", f"lp-{run}"], CA, f"eval-{run}.log")
-        wait(eval_fc)
-        say(f"{run}: EVALUATED (lp-{run})")
-        drop_merged(run)
     except Exception as e:
         say(f"{run}: FAILED {type(e).__name__}: {str(e)[:300]}")
+        return
+
+    def one(step):
+        try:
+            if step == "diag":  # fixed-set diagnostics over all snapshots (lora_modal.diagnose)
+                n = re.search(r"-n(\d+)", run)
+                wait(spawn(["lora_modal.py::diagnose", "--cond", cond, "--run", run] +
+                           (["--n-pairs", n.group(1)] if n else []), HERE, f"diag-{run}.log"))
+                say(f"{run}: DIAGNOSED")
+            else:
+                merge_eval(cond, run, 0 if step == "final" else int(step))
+        except Exception as e:
+            say(f"{run} step {step}: FAILED {type(e).__name__}: {str(e)[:300]}")
+    ts = [threading.Thread(target=one, args=(s,)) for s in steps]
+    for k, t in enumerate(ts):
+        t.start()
+        if k + 1 < len(ts):
+            import time
+            time.sleep(25)  # Modal's app-creation rate limit
+    for t in ts:
+        t.join()
 
 
 if __name__ == "__main__":
+    # python orchestrate.py dpo_standard=fc-...  sft_chosen=-  dpo_standard-n8000@diag,100,200,final=fc-...
+    # steps: snapshot steps to evaluate, "final" (best-validation adapter), "diag" (diagnostics over all snapshots)
     threads = []
     for i, arg in enumerate(sys.argv[1:]):
-        cond, fc = arg.split("=", 1)
-        t = threading.Thread(target=chain, args=(cond, fc))
+        run, fc = arg.split("=", 1)
+        run, _, steps = run.partition("@")
+        t = threading.Thread(target=chain, args=(run, fc, tuple(steps.split(",")) if steps else ("final",)))
         t.start()
         threads.append(t)
     for t in threads:

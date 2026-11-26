@@ -38,14 +38,20 @@ CONDITIONS = {  # name: (data, loss, kl_lambda)
     "sft_chosen_kl": ("sft_chosen", "sft_kl", 0.1),
     "margin_kl": ("pairs", "margin_kl", 0.5),
     "dpo_on_base": ("pairs", "dpo", None),
+    # sanity task: the same Dolci response behind two openers; chosen " Sure! ...", rejected " Okay. ..."
+    "toy_sure": ("toy", "dpo", None),
+    "toy_sure_reversed": ("toy_reversed", "dpo", None),
 }
+TOY_OPENERS = (" Sure! ", " Okay. ")  # (chosen, rejected) for toy_sure
 SFT_MODEL = "allenai/Olmo-3.1-32B-Instruct-SFT"
 BASE_MODEL = "allenai/Olmo-3-1125-32B"
 DATASET = "allenai/Dolci-Instruct-DPO"
 
 HP = dict(n_pairs=5000, lora_rank=64, lora_alpha=128, lr=1e-5, epochs=1, batch_size=1, grad_accum=8,
           max_seq_len=2048, beta=0.1, margin=1.0, warmup_max=50, eval_every=200, patience=10, max_ckpts=5,
-          clip=1.0, seed=42, ref_batch=4, pilot_val=40, resume_every=100)
+          clip=1.0, seed=42, ref_batch=4, pilot_val=40, resume_every=100, save_every=0,
+          lead_space=True)  # their code prefixes every response with a space: right for the base model's
+                            # 'Assistant:' format, off-distribution after a chat template's newline
 
 
 def model_for(cond):
@@ -78,8 +84,16 @@ def turn_marker(tok):
     return "assistant"
 
 
+def lead(tok):
+    """Whether responses get a leading space: always for a model without a chat template ("Assistant: ..."), else
+    as HP["lead_space"] (True = their code; False = the response starts as the chat template expects)."""
+    return HP["lead_space"] or tok.chat_template is None
+
+
 def pair_examples(rows, tok):
-    """All usable pairs in dataset order: prompt cut to 500 characters, responses to 1500, a leading space."""
+    """All usable pairs in dataset order: prompt cut to 500 characters, responses to 1500, a leading space (lead)."""
+    sp = lead(tok)
+    fix = (lambda x: x if x.startswith(" ") else " " + x) if sp else (lambda x: x.lstrip())
     out = []
     for r in rows:
         ch, rj = r["chosen"], r["rejected"]
@@ -90,14 +104,15 @@ def pair_examples(rows, tok):
             continue
         c, j = c[:1500], j[:1500]
         out.append(dict(prompt=user[:500], formatted_prompt=format_prompt(tok, user[:500]),
-                        chosen=c if c.startswith(" ") else " " + c, rejected=j if j.startswith(" ") else " " + j,
+                        chosen=fix(c), rejected=fix(j),
                         preference_type=r.get("preference_type", "unknown"), prompt_id=r.get("prompt_id")))
     return out
 
 
-def condition_data(cond, rows, tok, n=HP["n_pairs"]):
+def condition_data(cond, rows, tok, n=None):
     """The condition's train / test examples. Their main() seeds `random` with 42 before prepare_data; the sample of
     n pairs is the same for every condition, the 90/10 split follows the condition's own extra draws (shuffled)."""
+    n = n or HP["n_pairs"]
     random.seed(HP["seed"])
     ex = pair_examples(rows, tok)
     random.shuffle(ex)
@@ -110,6 +125,13 @@ def condition_data(cond, rows, tok, n=HP["n_pairs"]):
     elif kind == "pairs_reversed":
         for e in ex:
             e["chosen"], e["rejected"] = e["rejected"], e["chosen"]
+    elif kind in ("toy", "toy_reversed"):
+        a, b = TOY_OPENERS if kind == "toy" else TOY_OPENERS[::-1]
+        if not lead(tok):
+            a, b = a.lstrip(), b.lstrip()
+        for e in ex:
+            body = e["chosen"].lstrip()
+            e["chosen"], e["rejected"] = a + body, b + body
     elif kind in ("sft_chosen", "sft_rejected"):
         ex = [dict(prompt=e["prompt"], formatted_prompt=e["formatted_prompt"],
                    output=e["chosen" if kind == "sft_chosen" else "rejected"]) for e in ex]
@@ -168,9 +190,10 @@ def kl_on_response(policy_logits, ref_logits, labels):
 # ---- training ----------------------------------------------------------------------------------------------------
 
 def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=print, save_fn=lambda: None,
-          stop_after=None, seed=None):
+          stop_after=None, seed=None, save_every=None):
     """Train one condition; writes <out_dir>/adapter (best-validation checkpoint), history.json and timing.
-    seed: the training seed (LoRA init, example order); default HP["seed"]. The data split is fixed by prepare."""
+    seed: the training seed (LoRA init, example order); default HP["seed"]. The data split is fixed by prepare.
+    save_every: also keep the adapter every that many steps in <out_dir>/snapshots/step_<n> (training trajectories)."""
     import torch
     import torch.nn.functional as F
     from peft import LoraConfig, TaskType, get_peft_model
@@ -379,6 +402,9 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
                 save_resume()
         elif step % hp["resume_every"] == 0:
             save_resume()
+        if save_every and step % save_every == 0:
+            model.save_pretrained(out_dir / "snapshots" / f"step_{step}")
+            save_fn()
     timing["train_seconds"] = timing.get("train_seconds", 0) + time.time() - t_train
     timing["train_examples"] = step * hp["grad_accum"]
 
@@ -398,3 +424,88 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
         timing=timing, max_steps=max_steps, stop_after=stop_after), indent=2, default=str))
     save_fn()
     return timing
+
+
+# ---- diagnostics on a fixed held-out set -------------------------------------------------------------------------
+
+def diagnose(cond, model_path, data, snapshots, n_pairs=200, n_gen=16, gen_tokens=32, device="cuda", log=print):
+    """Per snapshot, on the first n_pairs held-out pairs of `data` (the same pairs for every snapshot and run):
+
+    logp_c / logp_r          mean summed log-prob of the chosen / rejected response under the policy
+    dlogp_c / dlogp_r        the same minus the reference (the SFT model, adapter off): likelihood displacement if
+                             the chosen one goes down too
+    ppl_c / ppl_r            per-token perplexity, pooled over tokens
+    ent_c / ent_r            mean next-token entropy (nats) of the policy over the response positions
+    margin / reward_acc      DPO implicit reward margin beta*((pc-rc)-(pr-rr)) and the share of pairs with margin > 0
+    gens                     greedy continuations of the first n_gen held-out prompts (the toy task's openers)
+
+    snapshots: [(step, adapter_dir or None)]; None = the untrained LoRA (step 0, identical to the reference)."""
+    import torch
+    import torch.nn.functional as F
+    from peft import LoraConfig, TaskType, get_peft_model, set_peft_model_state_dict
+    from safetensors.torch import load_file
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    hp = HP
+    tok = AutoTokenizer.from_pretrained(model_path)
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    model = AutoModelForCausalLM.from_pretrained(model_path, torch_dtype=torch.bfloat16 if device == "cuda" else torch.float32,
+                                                 device_map=device if device == "cuda" else None)
+    if device != "cuda":
+        model.to(device)
+    model = get_peft_model(model, LoraConfig(task_type=TaskType.CAUSAL_LM, r=hp["lora_rank"], lora_alpha=hp["lora_alpha"],
+                                             target_modules="all-linear", lora_dropout=0.0))
+    model.eval()
+    init = {k: v.clone() for k, v in model.state_dict().items() if "lora_" in k}
+    marker = tok(turn_marker(tok), add_special_tokens=False)["input_ids"]
+    dev = model.device if device == "cuda" else device
+    pairs = [e for e in data["test"] if "chosen" in e][:n_pairs]
+
+    def seq_stats(prompt, response, adapter=True):
+        ids, labels = encode(tok, prompt, response, marker, hp["max_seq_len"])
+        ids, labels = ids[None].to(dev), labels[None].to(dev)
+        with torch.no_grad():
+            if adapter:
+                lg = model(input_ids=ids).logits
+            else:
+                with model.disable_adapter():
+                    lg = model(input_ids=ids).logits
+        lp = F.log_softmax(lg[:, :-1].float(), -1)
+        lab = labels[:, 1:]
+        m = (lab != -100)
+        tok_lp = lp.gather(2, lab.clamp(min=0)[..., None])[..., 0]
+        ent = -(lp.exp() * lp).sum(-1)
+        return tok_lp[m].sum().item(), int(m.sum()), ent[m].mean().item()
+
+    t0 = time.time()
+    ref = [(seq_stats(e["formatted_prompt"], e["chosen"], False), seq_stats(e["formatted_prompt"], e["rejected"], False))
+           for e in pairs]
+    log(f"[diag {cond}] reference on {len(pairs)} pairs in {time.time() - t0:.0f}s")
+    out = []
+    for step, path in snapshots:
+        t0 = time.time()
+        if path is None:
+            model.load_state_dict(init, strict=False)
+        else:
+            set_peft_model_state_dict(model, load_file(str(Path(path) / "adapter_model.safetensors")))
+        pol = [(seq_stats(e["formatted_prompt"], e["chosen"]), seq_stats(e["formatted_prompt"], e["rejected"])) for e in pairs]
+        pc = torch.tensor([p[0][0] for p in pol]); pr = torch.tensor([p[1][0] for p in pol])
+        rc = torch.tensor([r[0][0] for r in ref]); rr = torch.tensor([r[1][0] for r in ref])
+        nc = sum(p[0][1] for p in pol); nr = sum(p[1][1] for p in pol)
+        margin = hp["beta"] * ((pc - rc) - (pr - rr))
+        gens = []
+        for e in pairs[:n_gen]:
+            ids = tok(e["formatted_prompt"], return_tensors="pt", add_special_tokens=False)["input_ids"].to(dev)
+            with torch.no_grad():
+                g = model.generate(ids, max_new_tokens=gen_tokens, do_sample=False, pad_token_id=tok.pad_token_id)
+            gens.append(tok.decode(g[0, ids.shape[1]:], skip_special_tokens=True))
+        row = dict(step=step, logp_c=pc.mean().item(), logp_r=pr.mean().item(), dlogp_c=(pc - rc).mean().item(),
+                   dlogp_r=(pr - rr).mean().item(), ppl_c=math.exp(-pc.sum().item() / nc), ppl_r=math.exp(-pr.sum().item() / nr),
+                   ent_c=sum(p[0][2] for p in pol) / len(pol), ent_r=sum(p[1][2] for p in pol) / len(pol),
+                   margin=margin.mean().item(), reward_acc=(margin > 0).float().mean().item(), gens=gens)
+        out.append(row)
+        log(f"[diag {cond}] step {step}: dlogp_c {row['dlogp_c']:+.2f} dlogp_r {row['dlogp_r']:+.2f} "
+            f"acc {row['reward_acc']:.2f} ppl_c {row['ppl_c']:.3f} ent_c {row['ent_c']:.3f} ({time.time() - t0:.0f}s)")
+    ref_row = dict(logp_c=float(rc.mean()), logp_r=float(rr.mean()))
+    return dict(condition=cond, model=model_path, n_pairs=len(pairs), reference=ref_row, snapshots=out)
