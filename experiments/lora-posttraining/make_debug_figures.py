@@ -110,7 +110,7 @@ def dpo8k():
             ("standard", "ns"): load("dpo_standard-n8000-ns"), ("reversed", "ns"): load("dpo_reversed-n8000-ns")}
     runs = {k: dolci(v, k[0]) for k, v in runs.items()}
     fig, axes = plt.subplots(2, 4, figsize=(18, 8.4))
-    diag_panels(axes[0], runs, names=("Dolci-chosen (strong model)", "Dolci-rejected (weak model)"))
+    diag_panels(axes[0], runs, names=("Dolci-chosen", "Dolci-rejected"))
     sft = mt_row("lp-official-sft")
     names = {("standard", "old"): "dpo_standard-n8000", ("reversed", "old"): "dpo_reversed-n8000",
              ("standard", "ns"): "dpo_standard-n8000-ns", ("reversed", "ns"): "dpo_reversed-n8000-ns"}
