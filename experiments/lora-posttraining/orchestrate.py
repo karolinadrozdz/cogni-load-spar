@@ -58,22 +58,24 @@ def drop_merged(cond):
         f"{(out.stdout + out.stderr)[-200:]}")
 
 
-def chain(cond, train_fc):
+def chain(run, train_fc):
+    """run: a condition, or <condition>-s<seed> for a run trained with --seed."""
+    cond = run.split("-s")[0]
     try:
         if train_fc != "-":  # "-": the adapter is already in runs/<cond>/adapter (uploaded), start at the merge
             wait(train_fc)
-        say(f"{cond}: TRAINED")
-        merge_fc = spawn(["lora_modal.py::merge", "--cond", cond], HERE, f"merge-{cond}.log")
+        say(f"{run}: TRAINED")
+        merge_fc = spawn(["lora_modal.py::merge", "--cond", cond, "--run", run], HERE, f"merge-{run}.log")
         wait(merge_fc)
-        say(f"{cond}: MERGED")
+        say(f"{run}: MERGED")
         eval_fc = spawn(["commitment_modal.py::main", "--task", "confidence_abstention", "--model",
-                         f"/cache/merged/{cond}", "--thinking", "off", "--questions", "popqa", "--gpu", "B200,H200",
-                         "--tag", f"lp-{cond}"], CA, f"eval-{cond}.log")
+                         f"/cache/merged/{run}", "--thinking", "off", "--questions", "popqa", "--gpu", "B200,H200",
+                         "--tag", f"lp-{run}"], CA, f"eval-{run}.log")
         wait(eval_fc)
-        say(f"{cond}: EVALUATED (lp-{cond})")
-        drop_merged(cond)
+        say(f"{run}: EVALUATED (lp-{run})")
+        drop_merged(run)
     except Exception as e:
-        say(f"{cond}: FAILED {type(e).__name__}: {str(e)[:300]}")
+        say(f"{run}: FAILED {type(e).__name__}: {str(e)[:300]}")
 
 
 if __name__ == "__main__":

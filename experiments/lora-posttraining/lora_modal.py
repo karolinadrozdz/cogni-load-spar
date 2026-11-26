@@ -69,9 +69,10 @@ def prepare(conds: str = ",".join(["dpo_standard", "dpo_no_ref", "dpo_shuffled",
 # retries + lora_train's resume state: a preempted or crashed container restarts from its last saved step
 @app.function(volumes={"/cache": cache, "/runs": runs}, secrets=[hf_secret], gpu=GPUS, memory=131072,
               timeout=10 * 3600, retries=modal.Retries(max_retries=3, initial_delay=30.0))
-def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0) -> str:
+def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0, seed: int = 0) -> str:
     import lora_train as lt
     tag = cond if not max_steps else f"{cond}-pilot{max_steps}"
+    tag += f"-s{seed}" if seed else ""  # seed 0 = HP['seed'] (42), the main runs
     out = Path("/runs/runs") / tag
     out.mkdir(parents=True, exist_ok=True)
     logf = open(out / "train.log", "a")
@@ -83,7 +84,7 @@ def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0) -> str:
 
     data = json.loads(Path(f"/runs/data/{cond}.json").read_text())
     timing = lt.train(cond, lt.model_for(cond), data, out, device="cuda", max_steps=max_steps or None,
-                      log=log, save_fn=runs.commit, stop_after=stop_after or None)
+                      log=log, save_fn=runs.commit, stop_after=stop_after or None, seed=seed or None)
     import torch
     timing["gpu"] = torch.cuda.get_device_name()
     (out / "timing.json").write_text(json.dumps(timing, indent=2))
@@ -92,31 +93,33 @@ def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0) -> str:
 
 
 @app.local_entrypoint()
-def train(cond: str, max_steps: int = 0, stop_after: int = 0):
+def train(cond: str, max_steps: int = 0, stop_after: int = 0, seed: int = 0):
     import lora_train as lt
     assert cond in lt.CONDITIONS, f"--cond must be one of {sorted(lt.CONDITIONS)}"
-    call = train_fn.spawn(cond, max_steps, stop_after)  # spawn, don't wait: a client crash must not cancel the run
+    call = train_fn.spawn(cond, max_steps, stop_after, seed)  # spawn, don't wait: a client crash must not cancel the run
     print(f"spawned {cond}{f' (pilot, {max_steps} steps)' if max_steps else ''}: {call.object_id}")
 
 
 @app.function(volumes={"/cache": cache, "/runs": runs}, secrets=[hf_secret], gpu=GPUS, memory=131072, timeout=3600)
-def merge_fn(cond: str) -> str:
+def merge_fn(cond: str, run: str = "") -> str:
+    """Merge runs/<run>/adapter (run defaults to cond, e.g. dpo_standard-s43) into /cache/merged/<run>."""
+    run = run or cond
     import torch
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     import lora_train as lt
-    adapter = Path("/runs/runs") / cond / "adapter"
+    adapter = Path("/runs/runs") / run / "adapter"
     model = AutoModelForCausalLM.from_pretrained(lt.model_for(cond), torch_dtype=torch.bfloat16, device_map="cuda")
     model = PeftModel.from_pretrained(model, str(adapter)).merge_and_unload()
-    dst = Path("/cache/merged") / cond
+    dst = Path("/cache/merged") / run
     model.save_pretrained(dst, safe_serialization=True, max_shard_size="5GB")
     AutoTokenizer.from_pretrained(lt.model_for(cond)).save_pretrained(dst)
     cache.commit()
-    return f"merged {cond} -> {dst}"
+    return f"merged {run} -> {dst}"
 
 
 @app.local_entrypoint()
-def merge(cond: str):
-    call = merge_fn.spawn(cond)
-    print(f"spawned merge {cond}: {call.object_id}")
+def merge(cond: str, run: str = ""):
+    call = merge_fn.spawn(cond, run)
+    print(f"spawned merge {run or cond}: {call.object_id}")

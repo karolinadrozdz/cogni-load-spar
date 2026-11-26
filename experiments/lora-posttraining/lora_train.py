@@ -168,8 +168,9 @@ def kl_on_response(policy_logits, ref_logits, labels):
 # ---- training ----------------------------------------------------------------------------------------------------
 
 def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=print, save_fn=lambda: None,
-          stop_after=None):
-    """Train one condition; writes <out_dir>/adapter (best-validation checkpoint), history.json and timing."""
+          stop_after=None, seed=None):
+    """Train one condition; writes <out_dir>/adapter (best-validation checkpoint), history.json and timing.
+    seed: the training seed (LoRA init, example order); default HP["seed"]. The data split is fixed by prepare."""
     import torch
     import torch.nn.functional as F
     from peft import LoraConfig, TaskType, get_peft_model
@@ -179,8 +180,9 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
     hp = HP
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    random.seed(hp["seed"])
-    torch.manual_seed(hp["seed"])
+    seed = hp["seed"] if seed is None else seed
+    random.seed(seed)
+    torch.manual_seed(seed)
     t_start = time.time()
 
     tok = AutoTokenizer.from_pretrained(model_path)
