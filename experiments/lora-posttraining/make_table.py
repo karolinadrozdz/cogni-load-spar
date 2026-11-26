@@ -26,6 +26,8 @@ ROWS = [  # condition label as in the paper, run tag
     ("SFT on chosen + KL", "lp-sft_chosen_kl"),
     ("SFT on rejected", "lp-sft_rejected"),
     ("DPO reversed", "lp-dpo_reversed"),
+    ("DPO standard (seed 43)", "lp-dpo_standard-s43"),
+    ("DPO reversed (seed 43)", "lp-dpo_reversed-s43"),
 ]
 
 
@@ -88,7 +90,8 @@ def main():
 
 NOTES = """\\* Official OLMo-3.1-32B-Instruct checkpoints (SFT\\* is the starting point of every LoRA row except DPO on base).
 PopQA, 1,000 items, thinking off, greedy; Phase 2 option "5" = abstain. ± = bootstrap SE over items. The paired column
-resamples the same items for the row and SFT\\* (2,000 resamples). One training seed (42) per row; LoRA rows stop at
+resamples the same items for the row and SFT\\* (2,000 resamples). Training seed 42; DPO standard and DPO reversed were also
+trained with seed 43 (same pairs and split; LoRA init and example order differ). LoRA rows stop at
 step 400 (best validation of steps 200/400, as in the paper's selection rule).
 DPO on base: allenai/Olmo-3-1125-32B has no chat template; it is trained and evaluated in the plain
 "User: ...\\n\\nAssistant:" format. It answers with a strong position-1 bias and almost never picks option 5, so its row

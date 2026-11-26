@@ -136,7 +136,7 @@ def lora_table3():
             b.plot(i + 0.22, mm["delta"], marker="D", ms=6, mfc="white", mec=INK, mew=1.3, ls="none", zorder=3)
             extra = True
     if extra:
-        b.plot([], [], marker="o", ms=7, color=INK, ls="none", label="seed 42 (± 95% CI)")
+        b.plot([], [], marker="o", ms=7, color=INK, ls="none", label="seed 42, with 95% CI")
         b.plot([], [], marker="D", ms=6, mfc="white", mec=INK, ls="none", label="seed 43")
         b.legend(loc="upper right")
     b.set_ylim(-0.02, 0.3)
