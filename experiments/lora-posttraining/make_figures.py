@@ -98,11 +98,12 @@ def think_line():
 # ---- 2. our Table 3 rows -----------------------------------------------------------------------------------------
 LORA = [  # label, tag; grouped as in the brackets below
     ("SFT*", "lp-official-sft"), ("DPO*", "lp-official-dpo"),
-    ("SFT on chosen", "lp-sft_chosen"), ("SFT on chosen + KL", "lp-sft_chosen_kl"), ("SFT on rejected", "lp-sft_rejected"),
     ("DPO standard", "lp-dpo_standard"), ("DPO shuffled", "lp-dpo_shuffled"), ("DPO reversed", "lp-dpo_reversed"),
-    ("DPO no-reference", "lp-dpo_no_ref"), ("Margin + KL", "lp-margin_kl"), ("DPO on base", "lp-dpo_on_base"),
+    ("DPO no-reference", "lp-dpo_no_ref"), ("Margin + KL", "lp-margin_kl"),
+    ("SFT on chosen", "lp-sft_chosen"), ("SFT on chosen + KL", "lp-sft_chosen_kl"), ("SFT on rejected", "lp-sft_rejected"),
+    ("DPO on base", "lp-dpo_on_base"),
 ]
-GROUPS = [(0, 1, "Official"), (2, 4, "SFT (LoRA)"), (5, 9, "DPO-type (LoRA)"), (10, 10, "no SFT")]
+GROUPS = [(0, 1, "Official"), (2, 6, "DPO-type (LoRA)"), (7, 9, "SFT (LoRA)"), (10, 10, "no SFT")]
 SEEDS = [43]
 
 
