@@ -80,6 +80,17 @@ def snapshot_saved(run, step):
     return f"step_{step}" in out.stdout
 
 
+def best_step(run):
+    """The step of the best-validation checkpoint that became runs/<run>/adapter (history.json)."""
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "history.json"
+        subprocess.run([MODAL, "volume", "get", "--force", "lora-posttraining", f"runs/{run}/history.json", str(p)],
+                       env=ENV, capture_output=True)
+        return json.loads(p.read_text())["best_step"] if p.exists() else None
+
+
 def live(run, cond, step):
     """Evaluate snapshot `step` as soon as training saves it (polls the volume every 5 minutes)."""
     import time
@@ -101,6 +112,7 @@ def chain(run, train_fc, steps=("final",)):
              for s in steps if s.startswith("+")]
     for t in early:
         t.start()
+    live_steps = {int(s[1:]) for s in steps if s.startswith("+")}
     steps = tuple(s for s in steps if not s.startswith("+"))
     try:
         if train_fc != "-":  # "-": the adapter is already in runs/<run>/adapter (uploaded), start at the merge
@@ -117,6 +129,8 @@ def chain(run, train_fc, steps=("final",)):
                 wait(spawn(["lora_modal.py::diagnose", "--cond", cond, "--run", run] +
                            (["--n-pairs", n.group(1)] if n else []), HERE, f"diag-{run}.log"))
                 say(f"{run}: DIAGNOSED")
+            elif step == "final" and best_step(run) in live_steps:  # the adapter is that snapshot: no second eval
+                say(f"{run}: final adapter = step {best_step(run)}, evaluated as lp-{run}-step{best_step(run)}")
             else:
                 merge_eval(cond, run, 0 if step == "final" else int(step))
         except Exception as e:
