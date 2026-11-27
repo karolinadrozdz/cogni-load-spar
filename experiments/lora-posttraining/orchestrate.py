@@ -74,10 +74,34 @@ def merge_eval(cond, run, step=0):
     drop_merged(name)
 
 
+def snapshot_saved(run, step):
+    out = subprocess.run([MODAL, "volume", "ls", "lora-posttraining", f"runs/{run}/snapshots"], env=ENV,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return f"step_{step}" in out.stdout
+
+
+def live(run, cond, step):
+    """Evaluate snapshot `step` as soon as training saves it (polls the volume every 5 minutes)."""
+    import time
+    try:
+        while not snapshot_saved(run, step):
+            time.sleep(300)
+        time.sleep(60)  # let the commit settle
+        merge_eval(cond, run, step)
+    except Exception as e:
+        say(f"{run} step {step}: FAILED {type(e).__name__}: {str(e)[:300]}")
+
+
 def chain(run, train_fc, steps=("final",)):
     """run: runs/<run> on the lora-posttraining volume, <condition>[-n<pairs>][-s<seed>]; steps: snapshot steps to
-    evaluate after training, "final" = the best-validation adapter. Steps run in parallel threads."""
+    evaluate after training, "final" = the best-validation adapter, "+<n>" = snapshot n as soon as it is saved
+    (during training). Steps run in parallel threads."""
     cond = run.split("-")[0]
+    early = [threading.Thread(target=live, args=(run, cond, int(s[1:])), daemon=True)  # daemon: ends if training fails
+             for s in steps if s.startswith("+")]
+    for t in early:
+        t.start()
+    steps = tuple(s for s in steps if not s.startswith("+"))
     try:
         if train_fc != "-":  # "-": the adapter is already in runs/<run>/adapter (uploaded), start at the merge
             wait(train_fc)
@@ -103,7 +127,7 @@ def chain(run, train_fc, steps=("final",)):
         if k + 1 < len(ts):
             import time
             time.sleep(25)  # Modal's app-creation rate limit
-    for t in ts:
+    for t in ts + early:
         t.join()
 
 
