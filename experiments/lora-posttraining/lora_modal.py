@@ -149,8 +149,17 @@ def merge_fn(cond: str, run: str = "", step: int = 0) -> str:
     model = AutoModelForCausalLM.from_pretrained(lt.model_for(cond), torch_dtype=torch.bfloat16, device_map="cuda")
     model = PeftModel.from_pretrained(model, str(adapter)).merge_and_unload()
     dst = Path("/cache/merged") / (f"{run}-step{step}" if step else run)
+    # Think checkpoints ship temperature / top_p without do_sample, which save_pretrained's strict check rejects;
+    # pass the check, then put the checkpoint's own generation_config.json back unchanged
+    model.generation_config.do_sample = True
     model.save_pretrained(dst, safe_serialization=True, max_shard_size="5GB")
     AutoTokenizer.from_pretrained(lt.model_for(cond)).save_pretrained(dst)
+    import shutil
+    from huggingface_hub import hf_hub_download
+    try:
+        shutil.copy(hf_hub_download(lt.model_for(cond), "generation_config.json"), dst / "generation_config.json")
+    except Exception as e:  # no generation_config.json in the repo: keep the saved one
+        print(f"generation_config.json not copied: {e}")
     cache.commit()
     return f"merged {run} -> {dst}"
 
