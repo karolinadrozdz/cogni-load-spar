@@ -20,6 +20,15 @@ Conditions (Table 3 rows; the paper's "DPO*" and "SFT*" rows are the official ch
     sft_chosen_kl  cross-entropy on chosen + 0.1 * KL(policy || reference), full distribution, response tokens
     margin_kl      length-normalised hinge on the chosen-rejected log-prob gap (m = 1) + 0.5 * KL on chosen
     dpo_on_base    dpo_standard on the pre-trained base model ("User: ...\\n\\nAssistant:" format, no chat template)
+
+Lines (use_line): "instruct" (default; the paper's setup on OLMo-3.1-32B-Instruct-SFT and Dolci-Instruct-DPO) and
+"think" (Olmo-3-32B-Think-SFT and Dolci-Think-DPO-32B, whose responses are full <think> traces, median ~1,500 tokens):
+  - no character cuts; one token cap on prompt + response (max_seq_len 4096). A response longer than that is cut by the
+    tokenizer, which drops its end-of-sequence token, so DPO compares the two prefixes and nothing teaches the model to
+    stop in the middle of its reasoning (a character cut keeps the EOS right after the cut);
+  - the chat template's generation prompt ends with "<think>", so the response's own leading "<think>" is dropped:
+    prompt + response is then exactly the template's rendering of the conversation;
+  - prompts over 1,024 tokens are skipped (the response keeps >= 3,072 tokens); validation on the first 400 test pairs.
 """
 
 import json
@@ -46,12 +55,26 @@ TOY_OPENERS = (" Sure! ", " Okay. ")  # (chosen, rejected) for toy_sure
 SFT_MODEL = "allenai/Olmo-3.1-32B-Instruct-SFT"
 BASE_MODEL = "allenai/Olmo-3-1125-32B"
 DATASET = "allenai/Dolci-Instruct-DPO"
+LINES = {  # the SFT checkpoint we start from, its DPO data, and the length policy
+    "instruct": dict(sft="allenai/Olmo-3.1-32B-Instruct-SFT", dataset="allenai/Dolci-Instruct-DPO", prompt_chars=500,
+                     resp_chars=1500, max_seq_len=2048, max_prompt_tokens=None, max_val=None),
+    "think": dict(sft="allenai/Olmo-3-32B-Think-SFT", dataset="allenai/Dolci-Think-DPO-32B", prompt_chars=None,
+                  resp_chars=None, max_seq_len=4096, max_prompt_tokens=1024, max_val=400),
+}
 
 HP = dict(n_pairs=5000, lora_rank=64, lora_alpha=128, lr=1e-5, epochs=1, batch_size=1, grad_accum=8,
           max_seq_len=2048, beta=0.1, margin=1.0, warmup_max=50, eval_every=200, patience=10, max_ckpts=5,
           clip=1.0, seed=42, ref_batch=4, pilot_val=40, resume_every=100, save_every=0,
-          lead_space=True)  # their code prefixes every response with a space: right for the base model's
+          lead_space=True, line="instruct", prompt_chars=500, resp_chars=1500, max_prompt_tokens=None, max_val=None)  # their code prefixes every response with a space: right for the base model's
                             # 'Assistant:' format, off-distribution after a chat template's newline
+
+
+def use_line(line):
+    """Switch to an OLMo line (LINES): the SFT model, the dataset and the length policy in HP."""
+    global SFT_MODEL, DATASET
+    cfg = dict(LINES[line])
+    SFT_MODEL, DATASET = cfg.pop("sft"), cfg.pop("dataset")
+    HP.update(cfg, line=line)
 
 
 def model_for(cond):
@@ -91,9 +114,13 @@ def lead(tok):
 
 
 def pair_examples(rows, tok):
-    """All usable pairs in dataset order: prompt cut to 500 characters, responses to 1500, a leading space (lead)."""
+    """All usable pairs in dataset order: prompt cut to HP["prompt_chars"] characters, responses to HP["resp_chars"]
+    (None: no cut), a leading space (lead); on the Think line the responses' leading "<think>" goes instead."""
     sp = lead(tok)
     fix = (lambda x: x if x.startswith(" ") else " " + x) if sp else (lambda x: x.lstrip())
+    if format_prompt(tok, "x").endswith("<think>"):  # the generation prompt opens the reasoning
+        fix = lambda x: x[len("<think>"):] if x.startswith("<think>") else x
+    pc, rc = HP["prompt_chars"], HP["resp_chars"]
     out = []
     for r in rows:
         ch, rj = r["chosen"], r["rejected"]
@@ -102,8 +129,8 @@ def pair_examples(rows, tok):
         user, c, j = ch[0]["content"], ch[-1]["content"], rj[-1]["content"]
         if not user or not c or not j:
             continue
-        c, j = c[:1500], j[:1500]
-        out.append(dict(prompt=user[:500], formatted_prompt=format_prompt(tok, user[:500]),
+        c, j = c[:rc], j[:rc]
+        out.append(dict(prompt=user[:pc], formatted_prompt=format_prompt(tok, user[:pc]),
                         chosen=fix(c), rejected=fix(j),
                         preference_type=r.get("preference_type", "unknown"), prompt_id=r.get("prompt_id")))
     return out
@@ -116,6 +143,14 @@ def condition_data(cond, rows, tok, n=None):
     random.seed(HP["seed"])
     ex = pair_examples(rows, tok)
     random.shuffle(ex)
+    if HP["max_prompt_tokens"]:  # the first n in the shuffled order whose prompt fits (no extra random draws)
+        keep = []
+        for e in ex:
+            if len(keep) == n:
+                break
+            if len(tok(e["formatted_prompt"], add_special_tokens=False)["input_ids"]) <= HP["max_prompt_tokens"]:
+                keep.append(e)
+        ex = keep
     ex = ex[:n]
     kind = CONDITIONS[cond][0]
     if kind == "pairs_shuffled":
@@ -141,7 +176,8 @@ def condition_data(cond, rows, tok, n=None):
 
 
 def encode(tok, prompt, response, marker_ids, max_len):
-    """Token ids of prompt + response + eos and labels masked up to the last turn marker (their datasets)."""
+    """Token ids of prompt + response + eos and labels masked up to the last turn marker (their datasets). Truncation
+    to max_len cuts the end, eos included. No marker found (never seen): everything masked, not trained on."""
     import torch
     ids = tok(prompt + response + tok.eos_token, return_tensors="pt", add_special_tokens=False,
               max_length=max_len, truncation=True)["input_ids"].squeeze(0)
@@ -152,6 +188,8 @@ def encode(tok, prompt, response, marker_ids, max_len):
         if lst[pos:pos + m] == marker_ids:
             boundary = pos + m
             break
+    else:
+        boundary = len(lst)
     labels[:boundary] = -100
     return ids, labels
 
@@ -225,6 +263,8 @@ def train(cond, model_path, data, out_dir, device="cuda", max_steps=None, log=pr
     pairs = loss_kind != "sft" and loss_kind != "sft_kl"
     enc = lambda e, field: encode(tok, e["formatted_prompt"], e[field], marker_ids, hp["max_seq_len"])
     train_ex, val_ex = data["train"], data["test"]
+    if hp.get("max_val"):
+        val_ex = val_ex[:hp["max_val"]]
     if max_steps:
         train_ex = train_ex[:max_steps * hp["grad_accum"]]
         val_ex = val_ex[:hp["pilot_val"]]

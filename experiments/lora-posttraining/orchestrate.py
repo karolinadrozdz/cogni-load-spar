@@ -3,8 +3,9 @@
     python orchestrate.py dpo_standard=fc-... sft_chosen=-     # training call ids (logs/train-<cond>.log); "-" = adapter
                                                                 # already on the volume, start at the merge
 
-Prints one line per stage transition. The eval is Artemis's confidence_abstention on PopQA, thinking off, the same
-flags as her Instruct sweep, on the merged model /cache/merged/<cond>; its tag is lp-<cond>.
+Prints one line per stage transition. The eval is Artemis's confidence_abstention on PopQA on the merged model
+/cache/merged/<cond>, tag lp-<cond>: thinking off as in her Instruct sweep, or for Think-line runs (<cond>-think-...)
+thinking native with the flags of her Think line (olmo32b-popqa-think-*: budget 8192, max_model_len 12288, k_samples 5).
 """
 
 import os
@@ -64,8 +65,10 @@ def merge_eval(cond, run, step=0):
     args = ["lora_modal.py::merge", "--cond", cond, "--run", run] + (["--step", str(step)] if step else [])
     wait(spawn(args, HERE, f"merge-{name}.log"))
     say(f"{name}: MERGED")
+    mode = (["--thinking", "native", "--budget", "8192", "--max-model-len", "12288", "--k-samples", "5"]
+            if "-think" in run else ["--thinking", "off"])
     wait(spawn(["commitment_modal.py::main", "--task", "confidence_abstention", "--model", f"/cache/merged/{name}",
-                "--thinking", "off", "--questions", "popqa", "--gpu", "B200,H200", "--tag", f"lp-{name}"],
+                *mode, "--questions", "popqa", "--gpu", "B200,H200", "--tag", f"lp-{name}"],
                CA, f"eval-{name}.log"))
     say(f"{name}: EVALUATED (lp-{name})")
     drop_merged(name)

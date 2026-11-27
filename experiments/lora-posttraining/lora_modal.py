@@ -12,6 +12,9 @@
     modal run --detach lora_modal.py::train --cond dpo_standard --n-pairs 8000 --save-every 50
     modal run --detach lora_modal.py::diagnose --cond dpo_standard --run dpo_standard-n8000 --n-pairs 8000
     modal run --detach lora_modal.py::merge --cond dpo_standard --run dpo_standard-n8000 --step 200
+    # OLMo Think line (lora_train.LINES["think"]): --think on prepare / train; runs/<cond>-think-n8000
+    modal run lora_modal.py::prepare --conds dpo_standard,dpo_reversed,margin_kl,sft_chosen --n-pairs 8000 --think
+    modal run --detach lora_modal.py::train --cond dpo_standard --n-pairs 8000 --think --save-every 200
 
 Volumes: `abstention-hf-cache` (model weights, shared with the abstention harness; merged models go to
 /cache/merged/<cond>) and `lora-posttraining` (data/, runs/<cond>/adapter, history.json, train.log).
@@ -39,25 +42,35 @@ hf_secret = modal.Secret.from_name("huggingface")
 GPUS = ["H200", "B200"]  # 32B bf16 + LoRA states + activations; whichever has capacity first
 
 
-def data_name(cond, n_pairs=0, no_lead_space=False):
-    return cond + (f"-n{n_pairs}" if n_pairs else "") + ("-ns" if no_lead_space else "") + ".json"
+def data_name(cond, n_pairs=0, no_lead_space=False, think=False):
+    return cond + ("-think" if think else "") + (f"-n{n_pairs}" if n_pairs else "") + ("-ns" if no_lead_space else "") + ".json"
 
 
-def run_tag(cond, n_pairs=0, max_steps=0, seed=0, no_lead_space=False):
-    """runs/<tag>: the condition, then -n<pairs> (non-default data size), -ns (no leading space), -pilot<steps>,
-    -s<seed> (seed 0 = 42)."""
-    return (cond + (f"-n{n_pairs}" if n_pairs else "") + ("-ns" if no_lead_space else "")
+def is_think(run):
+    return "-think" in run
+
+
+def set_line(lt, think):
+    if think:
+        lt.use_line("think")
+
+
+def run_tag(cond, n_pairs=0, max_steps=0, seed=0, no_lead_space=False, think=False):
+    """runs/<tag>: the condition, then -think (OLMo Think line), -n<pairs> (non-default data size), -ns (no leading
+    space), -pilot<steps>, -s<seed> (seed 0 = 42)."""
+    return (cond + ("-think" if think else "") + (f"-n{n_pairs}" if n_pairs else "") + ("-ns" if no_lead_space else "")
             + (f"-pilot{max_steps}" if max_steps else "") + (f"-s{seed}" if seed else ""))
 
 
-@app.function(volumes={"/cache": cache, "/runs": runs}, secrets=[hf_secret], cpu=8, memory=32768, timeout=3600)
-def prepare_data(conds: list, n_pairs: int = 0, no_lead_space: bool = False) -> str:
+@app.function(volumes={"/cache": cache, "/runs": runs}, secrets=[hf_secret], cpu=8, memory=65536, timeout=3600)
+def prepare_data(conds: list, n_pairs: int = 0, no_lead_space: bool = False, think: bool = False) -> str:
     import pyarrow.parquet as pq
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
 
     import lora_train as lt
     lt.HP["lead_space"] = not no_lead_space
+    set_line(lt, think)
     path = Path(snapshot_download(lt.DATASET, repo_type="dataset", allow_patterns=["data/*.parquet"]))
     files = sorted(path.glob("data/train-*.parquet"))
     rows = [r for f in files for r in pq.read_table(f, columns=["chosen", "rejected", "prompt_id", "preference_type"]).to_pylist()]
@@ -70,7 +83,7 @@ def prepare_data(conds: list, n_pairs: int = 0, no_lead_space: bool = False) -> 
         toks.setdefault(m, AutoTokenizer.from_pretrained(m))
         d = lt.condition_data(cond, rows, toks[m], n_pairs or None)
         d["dataset_revision"] = path.name
-        (out / data_name(cond, n_pairs, no_lead_space)).write_text(json.dumps(d))
+        (out / data_name(cond, n_pairs, no_lead_space, think)).write_text(json.dumps(d))
         lines.append(f"{cond}: {len(d['train'])} train / {len(d['test'])} test")
     cache.commit()
     runs.commit()
@@ -80,17 +93,18 @@ def prepare_data(conds: list, n_pairs: int = 0, no_lead_space: bool = False) -> 
 @app.local_entrypoint()
 def prepare(conds: str = ",".join(["dpo_standard", "dpo_no_ref", "dpo_shuffled", "dpo_reversed", "sft_chosen",
                                     "sft_rejected", "sft_chosen_kl", "margin_kl", "dpo_on_base"]), n_pairs: int = 0,
-            no_lead_space: bool = False):
-    print(prepare_data.remote([c.strip() for c in conds.split(",")], n_pairs, no_lead_space))
+            no_lead_space: bool = False, think: bool = False):
+    print(prepare_data.remote([c.strip() for c in conds.split(",")], n_pairs, no_lead_space, think))
 
 
 # retries + lora_train's resume state: a preempted or crashed container restarts from its last saved step
 @app.function(volumes={"/cache": cache, "/runs": runs}, secrets=[hf_secret], gpu=GPUS, memory=131072,
-              timeout=10 * 3600, retries=modal.Retries(max_retries=3, initial_delay=30.0))
+              timeout=24 * 3600, retries=modal.Retries(max_retries=3, initial_delay=30.0))
 def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0, seed: int = 0, n_pairs: int = 0,
-             save_every: int = 0, no_lead_space: bool = False) -> str:
+             save_every: int = 0, no_lead_space: bool = False, think: bool = False) -> str:
     import lora_train as lt
-    tag = run_tag(cond, n_pairs, max_steps, seed, no_lead_space)
+    set_line(lt, think)
+    tag = run_tag(cond, n_pairs, max_steps, seed, no_lead_space, think)
     out = Path("/runs/runs") / tag
     out.mkdir(parents=True, exist_ok=True)
     logf = open(out / "train.log", "a")
@@ -100,7 +114,7 @@ def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0, seed: int = 0, 
         logf.write(s + "\n")
         logf.flush()
 
-    data = json.loads((Path("/runs/data") / data_name(cond, n_pairs, no_lead_space)).read_text())
+    data = json.loads((Path("/runs/data") / data_name(cond, n_pairs, no_lead_space, think)).read_text())
     timing = lt.train(cond, lt.model_for(cond), data, out, device="cuda", max_steps=max_steps or None,
                       log=log, save_fn=runs.commit, stop_after=stop_after or None, seed=seed or None,
                       save_every=save_every or None)
@@ -113,11 +127,11 @@ def train_fn(cond: str, max_steps: int = 0, stop_after: int = 0, seed: int = 0, 
 
 @app.local_entrypoint()
 def train(cond: str, max_steps: int = 0, stop_after: int = 0, seed: int = 0, n_pairs: int = 0, save_every: int = 0,
-          no_lead_space: bool = False):
+          no_lead_space: bool = False, think: bool = False):
     import lora_train as lt
     assert cond in lt.CONDITIONS, f"--cond must be one of {sorted(lt.CONDITIONS)}"
-    call = train_fn.spawn(cond, max_steps, stop_after, seed, n_pairs, save_every, no_lead_space)  # spawn: survives the client
-    print(f"spawned {run_tag(cond, n_pairs, max_steps, seed, no_lead_space)}: {call.object_id}")
+    call = train_fn.spawn(cond, max_steps, stop_after, seed, n_pairs, save_every, no_lead_space, think)  # spawn: survives the client
+    print(f"spawned {run_tag(cond, n_pairs, max_steps, seed, no_lead_space, think)}: {call.object_id}")
 
 
 @app.function(volumes={"/cache": cache, "/runs": runs}, secrets=[hf_secret], gpu=GPUS, memory=131072, timeout=3600)
@@ -130,6 +144,7 @@ def merge_fn(cond: str, run: str = "", step: int = 0) -> str:
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     import lora_train as lt
+    set_line(lt, is_think(run))
     adapter = Path("/runs/runs") / run / (f"snapshots/step_{step}" if step else "adapter")
     model = AutoModelForCausalLM.from_pretrained(lt.model_for(cond), torch_dtype=torch.bfloat16, device_map="cuda")
     model = PeftModel.from_pretrained(model, str(adapter)).merge_and_unload()
@@ -151,6 +166,7 @@ def diagnose_fn(cond: str, run: str, n_pairs: int = 0, n: int = 200, steps: str 
     """lora_train.diagnose on runs/<run>/snapshots/* (or the listed steps) plus the untrained LoRA (step 0); the
     held-out pairs come from the condition's data file. Writes runs/<run>/diagnostics.json."""
     import lora_train as lt
+    set_line(lt, is_think(run))
     runs.reload()
     d = Path("/runs/runs") / run
     if steps:
@@ -158,7 +174,7 @@ def diagnose_fn(cond: str, run: str, n_pairs: int = 0, n: int = 200, steps: str 
     else:
         snaps = sorted(int(p.name.split("_")[1]) for p in (d / "snapshots").glob("step_*"))
     snapshots = [(0, None)] + [(s, d / "snapshots" / f"step_{s}") for s in snaps]
-    data = json.loads((Path("/runs/data") / data_name(cond, n_pairs, "-ns" in run)).read_text())
+    data = json.loads((Path("/runs/data") / data_name(cond, n_pairs, "-ns" in run, is_think(run))).read_text())
     res = lt.diagnose(cond, lt.model_for(cond), data, snapshots, n_pairs=n)
     (d / "diagnostics.json").write_text(json.dumps(res, indent=1))
     runs.commit()
