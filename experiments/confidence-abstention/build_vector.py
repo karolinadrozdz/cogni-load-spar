@@ -281,7 +281,7 @@ def build_paradigm(run, transfer, n_group=100, max_choice=0.28, norm_frac=0.03):
     lowest unsteered C (paradigm_groups: 3N window, int(max_choice N) per answer position, no top-up) ->
     paradigm_groups.csv. vectors.pt at the captured layers: V_pa (decision position of the prompt cut after the previous
     answer), V_conf (confidence decision position), V_trace
-    (commit trace mean), shuffled (V_trace with the 200 labels permuted, seed 0), V_transfer (`real` of `transfer`),
+    (commit trace mean), shuffled (V_trace with the high + low labels permuted, seed 0), V_transfer (`real` of `transfer`),
     random_0..2; scale_decision / scale_trace = norm_frac * mean over eval items of the commit decision-position norm /
     of the item's mean commit trace-position norm."""
     run = Path(run)
@@ -303,6 +303,8 @@ def build_paradigm(run, transfer, n_group=100, max_choice=0.28, norm_frac=0.03):
     rows = np.array(hi + lo)
     perm = np.random.default_rng(0).permutation(np.array([1] * len(hi) + [0] * len(lo))) == 1
     t = torch.load(transfer)
+    assert all(t["real"][L].shape[-1] == hid["conf_dec"].shape[-1] for L in layers), \
+        f"{transfer} was built in a model of another hidden size: pass --transfer-run from the same family"
     ev = uc.loc[evals]
     vectors = dict(layers=layers, V_pa=contrast(hid["pa_dec"], hi, lo), V_conf=contrast(hid["conf_dec"], hi, lo),
                    V_trace=contrast(hid["commit_trace"], hi, lo),

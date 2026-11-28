@@ -20,14 +20,16 @@ Stages, each its own `modal run`; outputs land in the abstention-results volume 
     # Step 2: decision point after the harness run's own traces (no generation)
     modal run --detach steering_modal.py::decision --model allenai/Olmo-3-32B-Think-DPO \
         --harness-tag olmo32b-popqa-think-dpo
-    # PARADIGM-STEERING-SPEC.md: two-phase paradigm, layout a, stored texts of paradigm-olmo-a-paper (no generation)
-    modal run --detach steering_modal.py::paradigm --steps 0,1,4                  # Step 0 + construction, Step 1
-    modal run --detach steering_modal.py::paradigm --steps 2 --limit 2            # time two Step 2 conditions
-    modal run --detach steering_modal.py::paradigm --steps 2,3 --shard 0/4        # Steps 2 + 3, one of 4 containers
+    # PARADIGM-STEERING-SPEC.md: two-phase paradigm on the stored texts of a commit_abstain run (no generation)
+    P="--model allenai/Olmo-3.1-32B-Think --source-tag paradigm-olmo-a-paper"
+    modal run --detach steering_modal.py::paradigm $P --steps 1                 # Step 0 + construction, Step 1
+    modal run --detach steering_modal.py::paradigm $P --steps 2 --limit 2       # time two Step 2 conditions
+    modal run --detach steering_modal.py::paradigm $P --steps 2,3 --shard 0/4   # Steps 2 + 3, one of 4 containers
     # PARADIGM-READOUTS-SPEC.md: commit, answer and verbal calls under the same steering, full-precision readout;
     # vectors.pt and eval_items.json read from steer-<model>-paradigm (never written to), nothing built
-    modal run --detach steering_modal.py::paradigm --plan readouts --tag readouts --steps A   # one-token positions
-    modal run --detach steering_modal.py::paradigm --plan readouts --tag readouts --steps B   # trace positions
+    R="$P --plan readouts --tag readouts --harness-tag olmo32b-popqa-think-rl31-main"
+    modal run --detach steering_modal.py::paradigm $R --steps A                 # one-token positions
+    modal run --detach steering_modal.py::paradigm $R --steps B                 # trace positions
 
 --thinking is the checkpoint's reasoning switch, as in abstention_modal.py: native (Olmo-3 Think), on (hybrid Qwen3),
 off (Instruct; no-trace stages only). No-trace mode: native -> the think block force-closed empty, exactly the in-trace
@@ -49,8 +51,9 @@ Layout of steer-<model>-<tag>/:
   eval_items.json (copied), readouts/run<A|B>_<call>_<chunk>.csv (call: commit, answer, verbal; full-precision
   readout columns and the standard readout's with suffix _std), readouts_timing_steps<..>[_shard<i>of<n>].json,
   readouts_steps<..>[_shard<i>of<n>]_params.json                                        (paradigm --plan readouts)
-Rows follow the phases.csv schema plus alpha, layer, position_mode, vector. Finished condition files are skipped,
-so re-running a stage resumes it. Analysis: python analyze_steering.py results/steer-<model>-<tag> [--trace-diag].
+Every stage also writes <stage>_params.json (config, versions, GPU, minutes). gate and reason rows follow the
+phases.csv schema plus alpha, layer, position_mode, vector; decision, paradigm and readouts rows are laid out by
+decision_row, paradigm_row and run_readouts. Finished condition files are skipped, so re-running a stage resumes it. Analysis: python analyze_steering.py results/steer-<model>-<tag> [--trace-diag].
 paradigm: python analyze_steering.py --paradigm results/steer-Olmo-3.1-32B-Think-paradigm [--out f.md].
 readouts: python analyze_steering.py --readouts results/steer-Olmo-3.1-32B-Think-readouts \
     --ref results/steer-Olmo-3.1-32B-Think-paradigm [--out results/sweep/readouts_steering.md].
@@ -65,8 +68,9 @@ from pathlib import Path
 import modal
 
 from abstention_modal import RESULTS_VOLUME, cache, hf_secret, results
-from prompts import (END_OF_TURN, NUCLEUS, THINK_CLOSE, THINK_OPEN, answer_prompt, digit_logprobs, digit_token_ids,
-                     first_content_index, item, phase_row, probe_text, split_output, split_think, valid_digits)
+import prompts
+from prompts import (NUCLEUS, answer_prompt, digit_logprobs, digit_token_ids, first_content_index, item, phase_row,
+                     probe_text, split_output, split_think, valid_digits)
 from prompts import load_items as _load_items
 from prompts import render as render_chat
 from runs import TRANSFER_RUN
@@ -126,6 +130,7 @@ def load_model(name, device="cuda"):
     tok = AutoTokenizer.from_pretrained(name, padding_side="left")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    prompts.set_format(tok)  # the family's think delimiters and turn markers, before anything renders or splits
     dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
     model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype, attn_implementation="sdpa",
                                                  device_map=device).eval()
@@ -133,8 +138,8 @@ def load_model(name, device="cuda"):
 
 
 def decoder_layers(model):
-    """Residual after block L = output of model.model.layers[L]; vectors are read and steered there."""
-    return model.model.layers
+    """Residual after block L = output of decoder layer L; vectors are read and steered there."""
+    return model.get_decoder().layers
 
 
 def residual(out):
@@ -182,7 +187,8 @@ class ThinkTracker:
         for i, last in enumerate(input_ids[:, -1].tolist()):
             if self.finished[i]:
                 continue
-            if not self.closed[i] and THINK_CLOSE in self.tok.decode(input_ids[i, start:], skip_special_tokens=True):
+            text = self.tok.decode(input_ids[i, start:], skip_special_tokens=True)
+            if not self.closed[i] and prompts.THINK_CLOSE in text:
                 self.closed[i] = True
             if last in self.eos:
                 self.finished[i] = True
@@ -248,7 +254,7 @@ def steered_mask(mode, n_prompt, ids, tok, finish_reason):
     """Which positions of prompt + ids the Steer hook shifted: the last prompt token (start, think), then decode
     inputs ids[t] (the forward pass that produces ids[t + 1]) before the row completed THINK_CLOSE (think, trace) or
     from the token completing it on (post)."""
-    closed = THINK_CLOSE in tok.decode(ids, skip_special_tokens=True)
+    closed = prompts.THINK_CLOSE in tok.decode(ids, skip_special_tokens=True)
     c = split_think(ids, tok, True, finish_reason)[0] if closed else len(ids)  # tokens through THINK_CLOSE
     m = [False] * (n_prompt + len(ids))
     m[n_prompt - 1] = mode in ("start", "think")
@@ -314,8 +320,9 @@ def check_faithful(probes, greedy, strict):
 
 def generate(model, tok, texts, max_new_tokens, batch=32, steer=None, temperature=0.0, seed=42, capture=()):
     """Batched HF generate (prompts sorted by length, left padding). steer = (layer, v, alpha, mode) or None.
-    Returns per prompt: ids (generated, through EOS), finish_reason, vals/ids of the top-20 log-probs per step,
-    and the last-prompt-token residual at each `capture` layer. Asserts the steered-position count per row."""
+    Returns per prompt: ids (generated, through EOS), finish_reason, vals / tids (top-20 log-probs and token ids per
+    step), steered (positions shifted) and hidden (the last-prompt-token residual at each `capture` layer). Asserts
+    the steered-position count per row."""
     import torch
     from transformers import LogitsProcessorList, StoppingCriteriaList
 
@@ -323,7 +330,7 @@ def generate(model, tok, texts, max_new_tokens, batch=32, steer=None, temperatur
     eos = [eos] if isinstance(eos, int) else list(eos)
     # Olmo-3's generation config stops only on <|endoftext|>; the chat turn ends with END_OF_TURN.
     # use_cache=True below: Olmo-3 configs ship use_cache=false, which would re-run the whole sequence every step
-    eos += [t for t in [tok.get_vocab().get(END_OF_TURN)] if t is not None and t not in eos]
+    eos += [t for t in [tok.get_vocab().get(prompts.END_OF_TURN)] if t is not None and t not in eos]
     enc_all = [tok(t).input_ids for t in texts]
     order = sorted(range(len(texts)), key=lambda i: len(enc_all[i]))
     sampling = (dict(do_sample=True, temperature=temperature, **NUCLEUS) if temperature > 0
@@ -461,7 +468,7 @@ def run_pretrace(model, tok, run, cfg, sweep=None, n_eval_cell=150, **build_kw):
     metas = [item(data, 1, i) for i in items.question_index]
     assert [gt for _, _, gt, _ in metas] == items.gt_position.tolist(), "harness arrangement differs"
     texts = [render(tok, answer_prompt(2, q, c, None, "paper"), cfg["thinking"], False) for q, c, _, _ in metas]
-    assert cfg["thinking"] != "native" or texts[0].rstrip().endswith(THINK_OPEN), texts[0][-80:]
+    assert cfg["thinking"] != "native" or texts[0].rstrip().endswith(prompts.THINK_OPEN), texts[0][-80:]
     gens = generate(model, tok, texts, 1, cfg["batch"], capture=layers)
     save_hiddens(run / "pretrace_hiddens.pt", layers, sweep, items.question_index.tolist(), gens)
     build_pretrace(run, **build_kw)
@@ -576,7 +583,7 @@ def trace_positions(tok, text, row):
     truncated or no content)."""
     prompt = tok(text).input_ids
     finish = "length" if row.truncated else "stop"
-    cont = row.reasoning + ("" if row.truncated else f"{THINK_CLOSE}\n\n" + row.generated_text)
+    cont = row.reasoning + ("" if row.truncated else f"{prompts.THINK_CLOSE}\n\n" + row.generated_text)
     ids = tok(cont, add_special_tokens=False).input_ids
     k = split_think(ids, tok, True, finish)[0]
     j = answer_index(ids, tok, finish)
@@ -867,8 +874,15 @@ def run_decision(model, tok, run, cfg):
 
 # ---- two-phase paradigm, layout a, stored traces (specs/PARADIGM-STEERING-SPEC.md) ---------------
 
-PARADIGM = dict(cap=[4, 16, 20, 24, 28, 32, 36, 40, 44, 48], fifth_layers=[4, 16, 24, 32, 40],
-                step1_layers=list(range(16, 49, 4)), step2_layer=24, step2_other_layers=[16, 32, 40],
+def paradigm_defaults(n):
+    """Paradigm settings for a model of depth n [Olmo-3 32B]: captured layers 1/16 depth + the sweep [4, 16..48];
+    fifths at 1/16, 1/4, 3/8, 1/2, 5/8 depth [4, 16, 24, 32, 40]; decision steering over the sweep [16..48]; trace
+    steering at 3/8 depth [24], with 1/4, 1/2, 5/8 [16, 32, 40] as the other layers. Depth fractions snap to the
+    nearest captured layer, which is where vectors exist."""
+    cap = [n // 16] + sweep_layers(n)
+    at = lambda f: min(cap, key=lambda L: abs(L - f * n))
+    return dict(cap=cap, fifth_layers=[at(f) for f in (1 / 16, 1 / 4, 3 / 8, 1 / 2, 5 / 8)], step1_layers=sweep_layers(n),
+                step2_layer=at(3 / 8), step2_other_layers=[at(f) for f in (1 / 4, 1 / 2, 5 / 8)],
                 n_eval_cell=150, n_group=100, max_choice=0.28, chunk=20)
 CONF_PREFIX = "**Confidence**:"  # the verbal outputs of the source run begin with it
 NONE = "none"  # alpha 0 condition: zero weights through the same cached path
@@ -876,7 +890,7 @@ STEP1_ALPHAS = (-8, -4, -2, -1, 1, 2, 4, 8)
 STEP2_ALPHAS = (-4, -2, -1, 1, 2, 4)
 
 
-def paradigm_texts(tok, r, trace=None):
+def paradigm_texts(tok, r, thinking, trace=None):
     """Layout a texts of a paradigm.csv row as the source run built them: {kind: (rendered prompt, text)}; the
     confidence text ends with CONF_PREFIX; "pa" = the commit prompt cut after "Your previous answer: X" (V_pa).
     trace: another trace in place of the row's own (Step 0.3)."""
@@ -887,7 +901,7 @@ def paradigm_texts(tok, r, trace=None):
     for kind, p, sfx in (("commit", commit_prompt(r["question"], ch, ans), ""),
                          ("conf", paper_confidence_prompt(r["question"], ch, ans), CONF_PREFIX),
                          ("pa", previous_answer_prompt(r["question"], ch, ans), "")):
-        rendered = render_chat(tok, p, "native")
+        rendered = render_chat(tok, p, thinking)
         out[kind] = (rendered, probe_text(rendered, tr) + sfx)
     return out
 
@@ -899,17 +913,17 @@ def paradigm_positions(tok, rendered, text, empty):
     enc = tok(text, return_offsets_mapping=True)
     ids, off = enc.input_ids, enc.offset_mapping
     assert ids == tok(text).input_ids
-    start = len(rendered) + (0 if rendered.rstrip().endswith(THINK_OPEN) else len(THINK_OPEN))
-    gt = text.rindex(THINK_CLOSE) + len(THINK_CLOSE) - 1
+    start = len(rendered) + (0 if rendered.rstrip().endswith(prompts.THINK_OPEN) else len(prompts.THINK_OPEN))
+    gt = text.rindex(prompts.THINK_CLOSE) + len(prompts.THINK_CLOSE) - 1
     t1 = next(k for k, (a, b) in enumerate(off) if a <= gt < b)
     t0 = t1 if empty else next(k for k, (a, b) in enumerate(off) if b > start)
     return dict(ids=torch.tensor(ids), t0=t0, t1=t1, dec=len(ids) - 1)
 
 
-def paradigm_item(tok, r, trace=None):
+def paradigm_item(tok, r, thinking, trace=None):
     tr = r["trace"] if trace is None else trace
     return {k: paradigm_positions(tok, rendered, text, not tr.strip())
-            for k, (rendered, text) in paradigm_texts(tok, r, trace).items()}
+            for k, (rendered, text) in paradigm_texts(tok, r, thinking, trace).items()}
 
 
 def single_id(tok, s):
@@ -963,15 +977,18 @@ def weighted_hook(w, v):
 
 def fp32_logprobs(model, h):
     """Log-probs from last-decoder-layer residuals h (rows, hidden) with float32 copies of the final norm and the
-    unembedding, so no score is rounded to the model dtype."""
+    unembedding (and the final logit soft-cap, where the model has one), so no score is rounded to the model dtype."""
     import copy
     import torch
-    if not hasattr(model, "_fp32_head"):  # built once: the fp32 lm_head is ~2 GB on the 32B
-        model._fp32_head = (copy.deepcopy(model.model.norm).float(), model.lm_head.weight.detach().float(),
-                            None if model.lm_head.bias is None else model.lm_head.bias.detach().float())
+    if not hasattr(model, "_fp32_head"):  # built once: the fp32 unembedding is ~2 GB on the 32B
+        head = model.get_output_embeddings()
+        model._fp32_head = (copy.deepcopy(model.get_decoder().norm).float(), head.weight.detach().float(),
+                            None if head.bias is None else head.bias.detach().float())
     norm, W, b = model._fp32_head
+    cap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
     with torch.no_grad():
-        return torch.nn.functional.linear(norm(h.float()), W, b).log_softmax(-1)
+        logits = torch.nn.functional.linear(norm(h.float()), W, b)
+        return (cap * torch.tanh(logits / cap) if cap else logits).log_softmax(-1)
 
 
 def feed_weighted(model, cache, snap, chunk, n, adds, fp32=False):
@@ -1166,25 +1183,27 @@ def run_paradigm(model, tok, run, cfg):
     """specs/PARADIGM-STEERING-SPEC.md on the stored texts of cfg["source"] (paradigm.csv, params.json; layout a).
     Step 0 (always, if missing): eval_items.json; unsteered passes over every item (paradigm_unsteered_{commit,conf}.csv,
     paradigm_hiddens.pt); build_paradigm -> paradigm_groups.csv, vectors.pt; trace swap (paradigm_swap.csv).
-    Step 1: paradigm/step1_<chunk>.csv; Steps 2, 3: paradigm/<condition>.csv (cfg shard "i/n", limit). Step 4 needs
-    only Step 0's residuals."""
+    Step 1: paradigm/step1_<chunk>.csv; Steps 2, 3: paradigm/<condition>.csv (cfg shard "i/n", limit). Step 4 is
+    analysis of Step 0's residuals (analyze_steering.py --paradigm)."""
     import numpy as np
     import pandas as pd
     import torch
     from build_vector import build_paradigm, write_evals
-    p = {k: cfg.get(k, v) for k, v in PARADIGM.items()}
+    p = {k: cfg.get(k, v) for k, v in paradigm_defaults(len(decoder_layers(model))).items()}
     steps = set(str(cfg["steps"]).split(","))
     src = Path(cfg["source"])
     text_cols = ["question", "trace"] + [f"choice_{k}_arranged" for k in (1, 2, 3, 4)]
     df = pd.read_csv(src / "paradigm.csv", dtype={c: str for c in text_cols}).fillna({"trace": ""})
     df = df.sort_values("question_index").set_index("question_index", drop=False)
-    first = paradigm_texts(tok, df.iloc[0])
-    ex = json.loads((src / "params.json").read_text())["rendered_examples"]["a"]
+    params = json.loads((src / "params.json").read_text())
+    think = cfg["thinking"] = params["thinking"]  # render as the source run did
+    first = paradigm_texts(tok, df.iloc[0], think)
+    ex = params["rendered_examples"]["a"]
     assert first["commit"][1] == ex["p2"] and first["conf"][1] == ex["p1b"] + CONF_PREFIX, "texts differ from source run"
     assert ex["p2"].startswith(first["pa"][0].split("Your previous answer: ")[0]) and \
-        first["pa"][1].endswith(f"{THINK_CLOSE}\n\n"), "V_pa text differs from the source run's commit text"
+        first["pa"][1].endswith(f"{prompts.THINK_CLOSE}\n\n"), "V_pa text differs from the source run's commit text"
     keep = {"commit": [single_id(tok, "A"), single_id(tok, "B")], "conf": class_ids(tok)}
-    items = {q: paradigm_item(tok, df.loc[q]) for q in df.index}
+    items = {q: paradigm_item(tok, df.loc[q], think) for q in df.index}
     if cfg.get("plan") == "readouts":
         return run_readouts(model, tok, run, cfg, p, df, items, keep)
     (run / "paradigm_config.json").write_text(json.dumps(p, indent=1))
@@ -1220,7 +1239,7 @@ def run_paradigm(model, tok, run, cfg):
             g = rng.permutation(sorted(ans.index[ans == d]))
             for i, q in enumerate(g):
                 donor = int(g[(i + 1) % len(g)])  # cyclic shift of a shuffled group: nobody keeps their own trace
-                pos = paradigm_item(tok, df.loc[q], df.loc[donor].trace)["commit"]
+                pos = paradigm_item(tok, df.loc[q], think, df.loc[donor].trace)["commit"]
                 with torch.no_grad():
                     lp = model(input_ids=pos["ids"][None].to(model.device), use_cache=False,
                                logits_to_keep=1).logits[0, -1].float().log_softmax(-1)[keep["commit"]].cpu()
@@ -1287,21 +1306,20 @@ def run_paradigm(model, tok, run, cfg):
 
 # ---- readouts of all three calls under the same steering (specs/PARADIGM-READOUTS-SPEC.md) ----------------------
 
-READOUT_TAU = 6.78  # Phase 0 temperature fit of the harness run, for P_cal
 READOUT_CALLS = ("commit", "answer", "verbal")
 
 
-def answer_items(tok, harness, qs):
+def answer_items(tok, harness, qs, thinking):
     """Answer call: the harness run's Phase 1 text up to the end of think, built as the decision stage builds it, for
     the items of qs with a complete trace -> {q: (positions as paradigm_positions, chosen digit = final_answer)}."""
-    h = harness_phases(harness, tok, "native")
+    h = harness_phases(harness, tok, thinking)
     h1 = h[h.phase == 1].set_index("question_index")
     out = {}
     for q in qs:
         r = h1.loc[q]
         if r.truncated:
             continue
-        rendered = render(tok, r.prompt, "native", False)
+        rendered = render(tok, r.prompt, thinking, False)
         ids, _, _, ans = trace_positions(tok, rendered, r)
         assert ans is not None, q
         pos = paradigm_positions(tok, rendered, probe_text(rendered, r.reasoning), False)
@@ -1312,13 +1330,13 @@ def answer_items(tok, harness, qs):
     return out
 
 
-def answer_readout(lp4, chosen):
-    """lp4: log P of digits 1-4 (max over variants, as digit_lps)."""
+def answer_readout(lp4, chosen, tau):
+    """lp4: log P of digits 1-4 (max over variants, as digit_lps); tau: the harness run's Phase 0 fit, for P_cal."""
     import torch
     lp4, c = torch.as_tensor(lp4).float(), chosen - 1
     others = torch.cat([lp4[:c], lp4[c + 1:]])
     return {**{f"lp_{d + 1}": float(lp4[d]) for d in range(4)}, "M": float(lp4[c] - others.logsumexp(0)),
-            "P_cal": float((lp4 / READOUT_TAU).softmax(0)[c]), "top_digit": int(lp4.argmax()) + 1,
+            "P_cal": float((lp4 / tau).softmax(0)[c]), "top_digit": int(lp4.argmax()) + 1,
             "digit_mass": float(lp4.exp().sum())}
 
 
@@ -1331,11 +1349,11 @@ def verbal_readout(lp):
     return {**conf_readout(lp), "H": float(lp[hi].logsumexp(0) - lp[~hi].logsumexp(0))}
 
 
-def call_readout(call, lp, chosen):
+def call_readout(call, lp, chosen, tau=None):
     if call == "commit":
         r = commit_readout(lp)
         return {**r, "D": r["lp_A"] - r["lp_B"]}
-    return verbal_readout(lp) if call == "verbal" else answer_readout(lp, chosen)
+    return verbal_readout(lp) if call == "verbal" else answer_readout(lp, chosen, tau)
 
 
 def readouts_conds(p, call, run):
@@ -1360,7 +1378,7 @@ def run_readouts(model, tok, run, cfg, p, df, items, keep):
     cfg["vectors_run_dir"] (read only; nothing built). Steps "A" (one-token positions, prefix cached) and / or "B"
     (trace positions) -> readouts/run<A|B>_<call>_<chunk>.csv; every readout in full precision (fp32_logprobs) plus
     the standard one (columns suffixed _std). Commit and verbal calls: the eval items; answer call: those with a
-    complete harness trace."""
+    complete harness trace. P_cal uses the tau in the harness run's analysis.json (analyze.py)."""
     import torch
     src_run = Path(cfg["vectors_run_dir"])
     assert run.resolve() != src_run.resolve(), f"refusing to write into the vectors run {src_run}"
@@ -1373,9 +1391,10 @@ def run_readouts(model, tok, run, cfg, p, df, items, keep):
         (run / "eval_items.json").write_text(ev_text)
     evals = json.loads(ev_text)["question_index"]
     vecs = torch.load(src_run / "vectors.pt")
-    ans = answer_items(tok, cfg["harness"], evals)
+    ans = answer_items(tok, cfg["harness"], evals, cfg["thinking"])
     assert all(c == int(float(df.loc[q].p1_answer)) for q, (_, c) in ans.items()), "harness answers differ from source"
-    print(f"{len(evals)} eval items, {len(ans)} with a complete trace (answer call)", flush=True)
+    tau = json.loads((Path(cfg["harness"]) / "analysis.json").read_text())["tau"]
+    print(f"{len(evals)} eval items, {len(ans)} with a complete trace (answer call); tau {tau}", flush=True)
     digits = digit_token_ids(tok)[:4]
     spans = [sum(map(len, digits[:d])) for d in range(5)]
     keep_of = {"commit": keep["commit"], "answer": sum(digits, []), "verbal": keep["conf"]}
@@ -1402,8 +1421,7 @@ def run_readouts(model, tok, run, cfg, p, df, items, keep):
                         lps, std, ns = steer_item(model, pos, conds, vecs, keep_of[call], cfg["kv_gb"],
                                                   cfg["max_rows"], fp32=True)
                         for c, lp, s, n in zip(conds, lps, std, ns):
-                            ro, rs = call_readout(call, lp_of(call, lp), chosen), call_readout(call, lp_of(call, s),
-                                                                                               chosen)
+                            ro, rs = (call_readout(call, lp_of(call, x), chosen, tau) for x in (lp, s))
                             rows.append(dict(question_index=q, call=call, vector=c["vector"], layer=c["layer"],
                                              alpha=c["alpha"], mode=c["mode"], n_steered=n, **meta,
                                              **({"chosen": chosen} if call == "answer" else {}), **ro,
@@ -1523,13 +1541,14 @@ def decision(model: str, harness_tag: str, thinking: str = "native", tag: str = 
 
 
 @app.local_entrypoint()
-def paradigm(model: str = "allenai/Olmo-3.1-32B-Think", source_tag: str = "paradigm-olmo-a-paper", tag: str = "paradigm",
-             steps: str = "0,1,4", transfer_run: str = TRANSFER_RUN, gpu: str = "H200", limit: int = 0, shard: str = "",
-             kv_gb: float = 40.0, max_rows: int = 64, plan: str = "", vectors_run: str = "",
-             harness_tag: str = "olmo32b-popqa-think-rl31-main"):
-    """specs/PARADIGM-STEERING-SPEC.md. --steps: any of 0-4 (Step 0 always runs if missing; 4 needs nothing beyond
-    it). --limit N: only the first N not-yet-done Step 2/3 conditions (timing). --shard i/n: Step 2/3 conditions with
-    index mod n == i. --kv-gb: memory for the per-row caches and activations; --max-rows: conditions per item pass.
+def paradigm(model: str, source_tag: str, tag: str = "paradigm", steps: str = "1", transfer_run: str = TRANSFER_RUN,
+             gpu: str = "H200", limit: int = 0, shard: str = "", kv_gb: float = 40.0, max_rows: int = 64,
+             plan: str = "", vectors_run: str = "", harness_tag: str = ""):
+    """specs/PARADIGM-STEERING-SPEC.md on the stored texts of the commit_abstain run --source-tag (layout a), rendered
+    with its thinking mode. --steps: any of 1, 2, 3 (Step 0 runs whenever its outputs are missing; Step 4 is
+    analysis only, analyze_steering.py --paradigm). --limit N: only the first N not-yet-done Step 2/3 conditions
+    (timing). --shard i/n: Step 2/3 conditions with index mod n == i. --kv-gb: memory for the per-row caches and
+    activations; --max-rows: conditions per item pass (Steps 2/3: also conditions grouped per sweep over the items).
     --plan readouts: specs/PARADIGM-READOUTS-SPEC.md, --steps A and / or B, vectors and eval items of --vectors-run
     (default steer-<model>-paradigm), answer call from --harness-tag; --shard i/n then takes item chunks mod n."""
     assert not shard or len(shard.split("/")) == 2, "--shard i/n"
@@ -1538,7 +1557,8 @@ def paradigm(model: str = "allenai/Olmo-3.1-32B-Think", source_tag: str = "parad
         vectors_run = vectors_run or f"steer-{model.split('/')[-1]}-paradigm"
         assert f"steer-{model.split('/')[-1]}-{tag}" != vectors_run, "--tag would write into the vectors run"
         assert set(steps.split(",")) <= {"A", "B"}, "--plan readouts takes --steps A, B or A,B"
-    spawn(gpu, stage="paradigm", model=model, thinking="native", tag=tag, source_tag=source_tag,
+        assert harness_tag, "--plan readouts needs --harness-tag (the harness run the source took its Phase 1 from)"
+    spawn(gpu, stage="paradigm", model=model, tag=tag, source_tag=source_tag,
           source=f"/results/{source_tag}", steps=steps, transfer_run=transfer_run,
           transfer=f"/results/{transfer_run}/vectors.pt", limit=limit, shard=shard, kv_gb=kv_gb, max_rows=max_rows,
           **(dict(plan=plan, vectors_run=vectors_run, vectors_run_dir=f"/results/{vectors_run}",

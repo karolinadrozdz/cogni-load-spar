@@ -512,10 +512,10 @@ def test_paradigm_tokens_olmo():
     ch, ans = [r[f"choice_{k}_arranged"] for k in (1, 2, 3, 4)], str(int(float(r["p1_answer"])))
     want = {k: probe_text(render(tok, f(r["question"], ch, ans), "native"), r["trace"])
             for k, f in (("commit", commit_prompt), ("conf", paper_confidence_prompt), ("pa", previous_answer_prompt))}
-    texts = sm.paradigm_texts(tok, r)
+    texts = sm.paradigm_texts(tok, r, "native")
     assert texts["commit"][1] == want["commit"] and texts["conf"][1] == want["conf"] + sm.CONF_PREFIX
     assert texts["pa"][1] == want["pa"] and want["commit"].startswith(want["pa"].split(f"Your previous answer: {ans}")[0])
-    item = sm.paradigm_item(tok, r)
+    item = sm.paradigm_item(tok, r, "native")
     dec = lambda k, i: tok.decode([int(item[k]["ids"][i])])
     for k in ("commit", "conf", "pa"):
         p = item[k]
@@ -577,7 +577,7 @@ def fake_paradigm_source(model, tok, n, path):
                  + f"I am {'fairly sure' if rng.random() < .5 else 'not sure'} it is option {ans}.")
         r = dict(question_index=i, question=q, **{f"choice_{k + 1}_arranged": c[k] for k in range(4)}, gt_position=gt,
                  layout="a", p1_answer=ans, is_correct=int(ans == gt), p1_truncated=int(i == 1), trace=trace)
-        texts = sm.paradigm_texts(tok, r)
+        texts = sm.paradigm_texts(tok, r, "native")
         with torch.no_grad():
             lp = {k: model(input_ids=torch.tensor([tok(t).input_ids]), use_cache=False).logits[0, -1].log_softmax(-1)
                   for k, (_, t) in texts.items()}
@@ -588,7 +588,7 @@ def fake_paradigm_source(model, tok, n, path):
             ex = dict(p2=texts["commit"][1], p1b=texts["conf"][1].removesuffix(sm.CONF_PREFIX))
     path.mkdir(parents=True)
     pd.DataFrame(rows).to_csv(path / "paradigm.csv", index=False)
-    (path / "params.json").write_text(json.dumps(dict(rendered_examples=dict(a=ex))))
+    (path / "params.json").write_text(json.dumps(dict(thinking="native", rendered_examples=dict(a=ex))))
 
 
 def test_paradigm(model, tok):
@@ -666,7 +666,7 @@ def test_paradigm(model, tok):
     assert len(s1[s1.vector == "V_pa"]) == len(evals) * len(PARADIGM_TEST["step1_layers"]) * len(sm.STEP1_ALPHAS)
     print(f"(c) V_pa in vectors.pt and Step 1 ({(s1.vector == 'V_pa').sum()} rows)")
     keep = [sm.single_id(tok, "A"), sm.single_id(tok, "B")]
-    items = {q: sm.paradigm_item(tok, src.loc[q]) for q in evals}
+    items = {q: sm.paradigm_item(tok, src.loc[q], "native") for q in evals}
     cond = lambda mode, a, L=24, v="V_trace", k=-1: dict(vector=v, layer=L, alpha=a, mode=mode, fifth=k)
 
     # (1) alpha 0 through the cached path, every mode
@@ -745,7 +745,7 @@ def test_answer_call_olmo():
     res = Path(__file__).parent / "results"
     evals = json.loads((res / "steer-Olmo-3.1-32B-Think-paradigm" / "eval_items.json").read_text())["question_index"]
     harness = res / "olmo32b-popqa-think-rl31-main"
-    ans = sm.answer_items(tok, harness, evals)
+    ans = sm.answer_items(tok, harness, evals, "native")
     h1 = pd.read_csv(harness / "phases.csv").query("phase == 1").set_index("question_index")
     assert len(ans) == 290 and set(evals) - set(ans) == set(q for q in evals if h1.truncated[q]), len(ans)
     for q, (pos, chosen) in ans.items():
@@ -770,6 +770,7 @@ def fake_readouts_inputs(model, tok, root, n_items, evals):
     pd.DataFrame(rows).to_csv(root / "harness" / "phases.csv", index=False)
     (root / "harness" / "params.json").write_text(json.dumps(dict(
         rendered_example=sm.render(tok, rows[0]["prompt"], "native", False))))
+    (root / "harness" / "analysis.json").write_text(json.dumps(dict(tau=6.78)))
     vr = root / "steer-Qwen3-0.6B-paradigm"
     vr.mkdir()
     H, g = model.config.hidden_size, torch.Generator().manual_seed(3)
@@ -782,7 +783,7 @@ def fake_readouts_inputs(model, tok, root, n_items, evals):
     keep = {"commit": [sm.single_id(tok, "A"), sm.single_id(tok, "B")], "conf": sm.class_ids(tok)}
     out = {"commit": [], "conf": []}
     for q in evals:
-        for kind, (_, text) in sm.paradigm_texts(tok, src.loc[q]).items():
+        for kind, (_, text) in sm.paradigm_texts(tok, src.loc[q], "native").items():
             if kind in out:
                 with torch.no_grad():
                     lp = model(input_ids=torch.tensor([tok(text).input_ids])).logits[0, -1].log_softmax(-1)[keep[kind]]
@@ -826,7 +827,7 @@ def test_readouts(model):
                       dtype={c: str for c in ["question", "trace"] + [f"choice_{k}_arranged" for k in (1, 2, 3, 4)]})
     src = src.set_index("question_index", drop=False)
     vecs = torch.load(vr / "vectors.pt")
-    ans = sm.answer_items(tok, root / "harness", evals)
+    ans = sm.answer_items(tok, root / "harness", evals, "native")
     digits = sm.digit_token_ids(tok)[:4]
     spans = [sum(map(len, digits[:d])) for d in range(5)]
     keep = {"commit": [sm.single_id(tok, "A"), sm.single_id(tok, "B")], "answer": sum(digits, []),
@@ -836,7 +837,7 @@ def test_readouts(model):
     # (1) alpha 0, cached path vs plain full forward, each call and mode
     worst = 0.0
     for q in evals:
-        item = sm.paradigm_item(tok, src.loc[q])
+        item = sm.paradigm_item(tok, src.loc[q], "native")
         for call, pos in (("commit", item["commit"]), ("verbal", item["conf"]), ("answer", ans.get(q, (None,))[0])):
             if pos is None:
                 continue
@@ -848,7 +849,7 @@ def test_readouts(model):
                 assert ns == [0]
             chosen = ans[q][1] if call == "answer" else None
             ro = sm.call_readout(call, torch.stack([ref[a:b].max() for a, b in zip(spans, spans[1:])])
-                                 if call == "answer" else ref, chosen)
+                                 if call == "answer" else ref, chosen, 6.78)
             col = {"commit": "logit_B", "verbal": "C", "answer": "M"}[call]
             z = df[(df.call == call) & (df.vector == "none") & (df.question_index == q)]
             assert set(z["mode"]) == ({"end", "readout", "trace"} if call == "verbal" else {"end", "trace"})
@@ -860,7 +861,7 @@ def test_readouts(model):
     assert worst < 1e-4
 
     # (2) end mode adds at t1 only; readout mode at dec only (verbal call, where they differ)
-    pos = sm.paradigm_item(tok, src.loc[evals[0]])["conf"]
+    pos = sm.paradigm_item(tok, src.loc[evals[0]], "native")["conf"]
     ids, T = pos["ids"], len(pos["ids"])
     assert pos["t1"] < pos["dec"]
     for mode, want in (("end", [pos["t1"]]), ("readout", [pos["dec"]])):

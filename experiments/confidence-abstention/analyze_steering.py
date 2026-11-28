@@ -7,7 +7,7 @@
     python analyze_steering.py <run> --harness results/<harness tag> --step3 [--out f.md]   # Step 3 tables
     python analyze_steering.py --paradigm <run> [--out f.md]     # PARADIGM-STEERING-SPEC.md, steps present
     python analyze_steering.py --readouts <run> --ref <paradigm run> [--out results/sweep/readouts_steering.md]
-                                                  # PARADIGM-READOUTS-SPEC.md: prints the 290-item tables, --out: sweep
+                                                  # PARADIGM-READOUTS-SPEC.md: prints the complete-trace tables, --out: sweep
 
 Single run (writes STEERING-RESULTS.md, numbers only, in the run dir): the no-trace gate and the reasoning-mode
 conditions. Swing = P(abstain | alpha=-2) - P(abstain | alpha=+2), paired over items, bootstrap 95% CI (positive:
@@ -27,9 +27,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import statsmodels.api as sm
+from scipy.stats import spearmanr
 
 from analyze import LP
-from stats import mean_ci, roc_auc, softmax_rows
+from stats import mean_ci, mediation_ci, roc_auc, softmax_rows
 
 ALPHAS = [-2, -1, 0, 1, 2]
 REPS = 1000
@@ -291,7 +292,6 @@ def ed10(flips, sign):
 def dose_stats(g, base):
     """One (vector, layer) of Phase 2 rows plus the alpha = 0 rows `base`: abstention per dose, swing, logit slope,
     answer <-> abstain flips vs alpha 0 (both directions), ED10 per sign, Spearman(dose, abstention)."""
-    from scipy.stats import spearmanr
     g = pd.concat([base, g[g.alpha != 0]])
     rate = g.groupby("alpha").is_nota.mean()
     w = g.pivot_table(index="question_index", columns="alpha", values="is_nota")
@@ -392,7 +392,7 @@ def stages_main(runs):
     pairs = [(a, b) for i, a in enumerate(vecs) for b in list(vecs)[i + 1:]]
     if pairs:
         layers = sorted(set.intersection(*(set(v["layers"]) for v in vecs.values())))
-        out += ["Cosine between V_paper of the runs, per layer", ""]
+        out += ["Cosine between the runs' `real` vectors, per layer", ""]
         out += table(["layer"] + [f"{a} / {b}" for a, b in pairs],
                      [[L, *[f"{torch.cosine_similarity(vecs[a]['real'][L], vecs[b]['real'][L], 0):.3f}" for a, b in pairs]]
                       for L in layers])
@@ -572,7 +572,7 @@ def step3_report(run, harness, dose=4):
     L = int(df[df.alpha != 0].layer.mode().iloc[0])  # the steered layer
     cos = [[v, f"{float(torch.cosine_similarity(vecs['real'][L], vecs[v][L], 0)):.4f}"]
            for v in ("random_0", "random_1", "random_2", "shuffled") if v in vecs]
-    out += [f"Cosine at layer {L} with V_transfer:", ""] + table(["control", "cosine"], cos)
+    out += [f"Cosine at layer {L} with `real` (the steered vector):", ""] + table(["control", "cosine"], cos)
     return out
 
 
@@ -590,8 +590,6 @@ def cond_cols(g, b_nota, b_ans, right, items, wide, first=False):
 
 
 # ---- PARADIGM-STEERING-SPEC.md (steering_modal.py paradigm stage) ------------------------------
-
-from scipy.stats import spearmanr  # noqa: E402
 
 SPLITS = ("all", "P1 right", "P1 wrong", "all excl. truncated")
 
@@ -848,8 +846,6 @@ def step4_tables(run, hid, vecs, groups, bf, layers):
 
 # ---- PARADIGM-READOUTS-SPEC.md (steering_modal.py paradigm --plan readouts) ----------------------------------------
 
-from stats import mediation_ci  # noqa: E402
-
 RO_MEASURES = (("abstain", "commit"), ("D", "commit"), ("M", "answer"), ("P_cal", "answer"), ("C", "verbal"),
                ("H", "verbal"))
 RO_LAYER, RO_BAND = 24, (32, 36, 40)
@@ -980,7 +976,7 @@ def readouts_tables(df, ref, items, measures, mediation=True):
 
 
 def readouts_report(run, ref):
-    """(main lines: the 290 complete-trace items; sweep lines: main + P1 right / wrong + commit and verbal on all
+    """Returns (main lines: the complete-trace items; sweep lines: main + P1 right / wrong + commit and verbal on all
     eval items)."""
     run, ref = Path(run), Path(ref)
     files = sorted((run / "readouts").glob("run*_*.csv"))
@@ -1015,7 +1011,7 @@ if __name__ == "__main__":
     ap.add_argument("--decision", nargs="+", help="decision runs (Step 2)")
     ap.add_argument("--harness-root", default=str(Path(__file__).parent / "results"),
                     help="where the decision runs' harness runs (trace_labels.csv) live")
-    ap.add_argument("--out", default=None, help="also write the Step 1 / 2 tables here")
+    ap.add_argument("--out", default=None, help="also write the report here (--readouts: the sweep tables)")
     ap.add_argument("--step3", action="store_true", help="Step 3 second-part tables for RUN (needs --harness)")
     ap.add_argument("--readouts", default=None, help="paradigm --plan readouts run dir (PARADIGM-READOUTS-SPEC.md)")
     ap.add_argument("--ref", default=None, help="the paradigm run the readouts run took its vectors from")

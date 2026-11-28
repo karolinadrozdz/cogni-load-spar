@@ -182,12 +182,19 @@ is read from the checkpoint.
 - **Format conventions:** the top block of `prompts.py`: think delimiters (`THINK_OPEN`, `THINK_CLOSE`), the ChatML
   system / end-of-turn markers (`SYSTEM_OPEN`, `END_OF_TURN`; the latter is also an extra stop token in HF generation),
   thinking-mode sampling (`THINKING_TEMPERATURE`, `NUCLEUS`) and the tokens the digit readout accepts
-  (`DIGIT_VARIANTS`). Olmo 3 and Qwen3 share them; a family with other conventions changes them there and every stage
-  follows.
+  (`DIGIT_VARIANTS`). Olmo 3 and Qwen3 share them; `set_format(tok)` switches to another family's (Gemma 4 now), and
+  the harness and the steering stages both call it when they load the tokenizer. Code reads them as `prompts.X` at use
+  time, never by `from prompts import X`, so the switch reaches it.
 - **Steering layers:** defaults are functions of the model's depth in `steering_modal.py` (`LAYER_STEP`,
-  `sweep_layers`, `vector_layers`, `stages_layers`, `trace_diag_layers`; for Olmo-3 32B's 64 layers: sweep 16–48,
-  `gate --plan stages` candidates 16–32, `trace_diag` 24/40/48/56). `--layers` overrides them. Residuals are read at
-  `model.model.layers[L]` (`decoder_layers`), the Llama / Qwen / Olmo layout; another layout changes that function.
+  `sweep_layers`, `vector_layers`, `stages_layers`, `trace_diag_layers`, `paradigm_defaults`; for Olmo-3 32B's 64
+  layers: sweep 16–48, `gate --plan stages` candidates 16–32, `trace_diag` 24/40/48/56, paradigm trace steering at 24).
+  `--layers` overrides them. Residuals are read at the output of `model.get_decoder().layers[L]` (`decoder_layers`),
+  and the float32 readout (`fp32_logprobs`) uses `get_decoder().norm`, `get_output_embeddings()` and the config's
+  `final_logit_softcapping` if set; a model whose HF class lacks these accessors changes those two functions.
+- **Paradigm stages:** `paradigm --model <id> --source-tag <commit_abstain run>` renders with the source run's
+  `--thinking` (its `params.json`) and checks its texts against the run's rendered examples. `--plan readouts` also
+  needs `--harness-tag` (the harness run the source took its Phase 1 from); P_cal uses `tau` from that run's
+  `analysis.json`, so run `analyze.py` on it first. `--transfer-run` must come from a model of the same hidden size.
 - **Which run is which checkpoint:** `runs.py`. The Olmo lines (`THINK`, `INSTRUCT`: label → tag suffix, HF model,
   revision) and the run sets of the cross-run analyses (`READOUT_LINES`, `ENTROPY_RUNS`, `KL_CHECKPOINTS`,
   `PHASE4_RUNS`, `LENGTH_*`, `STEER_EVAL_RUN`, `TRANSFER_RUN`). Add the new runs' tags there (a new line is a new table
