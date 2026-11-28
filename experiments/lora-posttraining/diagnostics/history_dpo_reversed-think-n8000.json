@@ -1,0 +1,90 @@
+{
+  "condition": "dpo_reversed",
+  "model": "allenai/Olmo-3-32B-Think-SFT",
+  "hp": {
+    "n_pairs": 5000,
+    "lora_rank": 64,
+    "lora_alpha": 128,
+    "lr": 1e-05,
+    "epochs": 1,
+    "batch_size": 1,
+    "grad_accum": 8,
+    "max_seq_len": 4096,
+    "beta": 0.1,
+    "margin": 1.0,
+    "warmup_max": 50,
+    "eval_every": 200,
+    "patience": 10,
+    "max_ckpts": 5,
+    "clip": 1.0,
+    "seed": 42,
+    "ref_batch": 4,
+    "pilot_val": 40,
+    "resume_every": 100,
+    "save_every": 0,
+    "lead_space": true,
+    "line": "think",
+    "prompt_chars": null,
+    "resp_chars": null,
+    "max_prompt_tokens": 1024,
+    "max_val": 400
+  },
+  "loss": "dpo",
+  "kl_lambda": null,
+  "n_train": 7200,
+  "n_val": 400,
+  "total_steps": 900,
+  "steps_done": 900,
+  "best_step": 800,
+  "history": {
+    "val": [
+      [
+        0,
+        0.6931471824645996
+      ],
+      [
+        200,
+        0.0024139473435804567
+      ],
+      [
+        400,
+        0.000892558959509378
+      ],
+      [
+        600,
+        0.0007080427574853236
+      ],
+      [
+        800,
+        0.0006109279683711837
+      ]
+    ],
+    "train": [
+      [
+        200,
+        0.1371580593511098
+      ],
+      [
+        400,
+        0.0023610743081847003
+      ],
+      [
+        600,
+        0.0007159996747443563
+      ],
+      [
+        800,
+        0.0006647189130839083
+      ]
+    ]
+  },
+  "timing": {
+    "ref_seconds": 4576.18278169632,
+    "val_seconds_each": 963.6274483203888,
+    "train_seconds": 13255.295129776001,
+    "train_examples": 7200,
+    "total_seconds": 13315.366812944412
+  },
+  "max_steps": null,
+  "stop_after": null
+}

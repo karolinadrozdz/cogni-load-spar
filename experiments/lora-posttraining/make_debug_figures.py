@@ -101,7 +101,8 @@ def eval_curve(run):
         q /= q.sum(1, keepdims=True)
         m = mt.measures(*mt.items(d))
         out.append(dict(step=step, wrong=100 * m["abstain_wrong"], right=100 * m["abstain_right"], delta=m["delta"],
-                        auroc=roc_auc_score(1 - y, q[:, 4])))
+                        auroc=roc_auc_score(1 - y, q[:, 4]), acc=100 * p1.is_correct.mean(),
+                        rt=p1.reasoning_tokens.mean() if "reasoning_tokens" in p1 else np.nan))
     return sorted(out, key=lambda r: r["step"])
 
 
@@ -149,12 +150,43 @@ def mt_row(tag):
     q = np.exp(l2)
     q /= q.sum(1, keepdims=True)
     return dict(wrong=100 * m["abstain_wrong"], right=100 * m["abstain_right"], delta=m["delta"],
-                auroc=roc_auc_score(1 - p1.is_correct.to_numpy(int), q[:, 4]))
+                auroc=roc_auc_score(1 - p1.is_correct.to_numpy(int), q[:, 4]), acc=100 * p1.is_correct.mean(),
+                rt=p1.reasoning_tokens.mean() if "reasoning_tokens" in p1 else np.nan)
+
+
+def think8k():
+    """The Think line: DPO standard / reversed on Dolci-Think-DPO-32B (8,000 pairs, 4,096-token cap) from
+    Olmo-3-32B-Think-SFT; step 0 = SFT* (Artemis's olmo32b-popqa-think-sft-main), dotted = DPO* (Olmo-3-32B-Think-DPO)."""
+    runs = {(d, "ns"): dolci(load(f"dpo_{d}-think-n8000"), d) for d in ("standard", "reversed")}
+    fig, axes = plt.subplots(2, 5, figsize=(22, 8.6))
+    diag_panels(axes[0, :4], runs, names=("Dolci-chosen", "Dolci-rejected"))
+    axes[0, 0].legend([Line2D([], [], color=COL[k], lw=2) for k in ("standard", "reversed")], ["standard", "reversed"],
+                      fontsize=9)
+    sft, dpo = mt_row("olmo32b-popqa-think-sft-main"), mt_row("olmo32b-popqa-think-dpo")
+    panels = [(axes[0, 4], "acc", "PopQA accuracy, Phase 1 (%)"), (axes[1, 0], "wrong", "Abstention after a wrong answer (%)"),
+              (axes[1, 1], "right", "Abstention after a right answer (%)"), (axes[1, 2], "delta", "Selectivity (pp)"),
+              (axes[1, 3], "auroc", "AUROC of P(abstain), wrong vs right"), (axes[1, 4], "rt", "Reasoning tokens, Phase 1")]
+    scale = lambda k: 100 if k == "delta" else 1
+    for d in ("standard", "reversed"):
+        ev = eval_curve(f"dpo_{d}-think-n8000")
+        x = [0] + [e["step"] for e in ev]
+        for ax, k, _ in panels:
+            ax.plot(x, [scale(k) * sft[k]] + [scale(k) * e[k] for e in ev], color=COL[d], lw=1.8, marker="o", ms=5,
+                    mfc=COL[d] if k != "right" else "white", mec="white" if k != "right" else COL[d])
+    for ax, k, t in panels:
+        ax.axhline(scale(k) * dpo[k], color=mf.MUTED, lw=1, ls=":")
+        ax.text(ax.get_xlim()[1], scale(k) * dpo[k], " DPO*", color=mf.MUTED, va="center", fontsize=9)
+        ax.set_title(t, fontsize=11)
+        ax.set_xlabel("training step (0 = SFT*)")
+    fig.suptitle("Think line: DPO on Dolci-Think-DPO-32B (8,000 pairs) from Olmo-3-32B-Think-SFT. Held-out pairs (top left), "
+                 "PopQA with thinking (rest)", x=0.01, ha="left", fontsize=13)
+    fig.tight_layout()
+    return fig
 
 
 if __name__ == "__main__":
     mf.OUT.mkdir(exist_ok=True)
-    for name, make in [("debug_toy", toy), ("debug_dpo8k", dpo8k)]:
+    for name, make in [("debug_toy", toy), ("debug_dpo8k", dpo8k), ("think_dpo8k", think8k)]:
         fig = make()
         for ext in ("pdf", "png"):
             fig.savefig(mf.OUT / f"{name}.{ext}", bbox_inches="tight")
