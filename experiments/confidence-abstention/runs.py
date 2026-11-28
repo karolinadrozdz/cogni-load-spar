@@ -82,4 +82,3 @@ LENGTH_ROUTE_RUNS = [think_tag("SFT final"), think_tag("RL 2300"), "80b-thinking
 
 # ---- steering runs ----------------------------------------------------------------------------------------------
 STEER_EVAL_RUN = "steer-Olmo-3.1-32B-Think-main"  # its eval_items.json: the 300 items entropy_kl.py reads
-TRANSFER_RUN = "steer-Olmo-3.1-32B-Instruct-main"  # default V_transfer source of steering_modal.py::decision

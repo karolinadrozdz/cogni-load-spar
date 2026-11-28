@@ -8,6 +8,8 @@ __pycache__/
 # Run outputs live on the results volume, not in git.
 results/
 *.pt
+# the steering vector handed to collaborators (STEERING.md)
+!experiments/confidence-abstention/data/vectors/*.pt
 .DS_Store
 
 # Modal client output (local paths, app ids)

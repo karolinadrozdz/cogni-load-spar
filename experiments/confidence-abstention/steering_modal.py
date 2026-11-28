@@ -1,6 +1,7 @@
 """Confidence steering (Kumaran et al. 2026 recipe) with and without a reasoning trace, HF transformers on Modal.
 
-Stages, each its own `modal run`; outputs land in the abstention-results volume under steer-<model>-<tag>/:
+Stages, each its own `modal run`; outputs land in the abstention-results volume under
+steer-<model>[_<revision>]-<tag>/ (revision: paradigm --revision):
     # no-trace Phase 0 + 1, Phase 2 on the Phase 0 questions with last-prompt-token residuals, then vectors.pt +
     # eval_items.json (build_vector.py)
     modal run --detach steering_modal.py::notrace --model Qwen/Qwen3-8B --thinking on --tag pilot
@@ -53,7 +54,8 @@ Layout of steer-<model>-<tag>/:
   readouts_steps<..>[_shard<i>of<n>]_params.json                                        (paradigm --plan readouts)
 Every stage also writes <stage>_params.json (config, versions, GPU, minutes). gate and reason rows follow the
 phases.csv schema plus alpha, layer, position_mode, vector; decision, paradigm and readouts rows are laid out by
-decision_row, paradigm_row and run_readouts. Finished condition files are skipped, so re-running a stage resumes it. Analysis: python analyze_steering.py results/steer-<model>-<tag> [--trace-diag].
+decision_row, paradigm_row and run_readouts. Finished condition files are skipped, so re-running a stage resumes it.
+Analysis: python analyze_steering.py results/steer-<model>-<tag> [--trace-diag].
 paradigm: python analyze_steering.py --paradigm results/steer-Olmo-3.1-32B-Think-paradigm [--out f.md].
 readouts: python analyze_steering.py --readouts results/steer-Olmo-3.1-32B-Think-readouts \
     --ref results/steer-Olmo-3.1-32B-Think-paradigm [--out results/sweep/readouts_steering.md].
@@ -73,10 +75,12 @@ from prompts import (NUCLEUS, answer_prompt, digit_logprobs, digit_token_ids, fi
                      probe_text, split_output, split_think, valid_digits)
 from prompts import load_items as _load_items
 from prompts import render as render_chat
-from runs import TRANSFER_RUN
 
 HERE = Path(__file__).parent
 DATA = Path("/data") if Path("/data").exists() else HERE / "data"
+# V_transfer: the no-trace Olmo-3.1 32B Instruct confidence vector, shipped in the repo (STEERING.md); --transfer-run
+# <run> takes the vectors.pt of a run on the results volume instead
+TRANSFER_FILE = "/data/vectors/olmo-3.1-32b-instruct-transfer.pt"
 GATE_ALPHAS = (-2, -1, 0, 1, 2)
 STAGES_ALPHAS = (-8, -4, -2, -1, 0, 1, 2, 4, 8)
 STAGES_CONTROL_ALPHAS = (-8, -2, 2, 8)
@@ -124,15 +128,15 @@ DEFAULT_LAYERS = {"gate": stages_layers, "trace_diag": trace_diag_layers, "decis
 
 # ---- model, hooks, generation ---------------------------------------------------------------
 
-def load_model(name, device="cuda"):
+def load_model(name, device="cuda", revision=None):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(name, padding_side="left")
+    tok = AutoTokenizer.from_pretrained(name, revision=revision, padding_side="left")
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
     prompts.set_format(tok)  # the family's think delimiters and turn markers, before anything renders or splits
     dtype = torch.bfloat16 if device.startswith("cuda") else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype, attn_implementation="sdpa",
+    model = AutoModelForCausalLM.from_pretrained(name, revision=revision, dtype=dtype, attn_implementation="sdpa",
                                                  device_map=device).eval()
     return model, tok
 
@@ -1196,6 +1200,8 @@ def run_paradigm(model, tok, run, cfg):
     df = pd.read_csv(src / "paradigm.csv", dtype={c: str for c in text_cols}).fillna({"trace": ""})
     df = df.sort_values("question_index").set_index("question_index", drop=False)
     params = json.loads((src / "params.json").read_text())
+    assert (params["model"], params.get("revision") or "") == (cfg["model"], cfg.get("revision") or ""), \
+        f"{src.name} is {params['model']} {params.get('revision') or ''}: pass that --model / --revision"
     think = cfg["thinking"] = params["thinking"]  # render as the source run did
     first = paradigm_texts(tok, df.iloc[0], think)
     ex = params["rendered_examples"]["a"]
@@ -1439,8 +1445,17 @@ STAGES = {"notrace": run_notrace, "gate": run_gate, "reason": run_reason, "pretr
           "trace_diag": run_trace_diag, "decision": run_decision, "paradigm": run_paradigm}
 
 
+def run_name(model, tag, revision=""):
+    """steer-<model>[_<revision>]-<tag>: one folder per checkpoint and tag."""
+    return f"steer-{model.split('/')[-1]}{'_' + revision if revision else ''}-{tag}"
+
+
 def run_dir(cfg):
-    return Path("/results") / f"steer-{cfg['model'].split('/')[-1]}-{cfg['tag']}"
+    return Path("/results") / run_name(cfg["model"], cfg["tag"], cfg.get("revision", ""))
+
+
+def transfer_path(transfer_run):
+    return f"/results/{transfer_run}/vectors.pt" if transfer_run else TRANSFER_FILE
 
 
 @app.function(volumes={"/cache": cache, "/results": results}, secrets=[hf_secret], timeout=8 * 60 * 60,
@@ -1448,7 +1463,7 @@ def run_dir(cfg):
 def stage(cfg: dict) -> str:
     import torch
     import transformers
-    model, tok = load_model(cfg["model"])
+    model, tok = load_model(cfg["model"], revision=cfg.get("revision") or None)
     cache.commit()
     run = run_dir(cfg)
     run.mkdir(parents=True, exist_ok=True)
@@ -1470,7 +1485,7 @@ def stage(cfg: dict) -> str:
 def spawn(gpu, **cfg):
     # spawn, don't wait: a client blocked on .remote() cancels the run if it crashes (see abstention_modal.main)
     call = stage.with_options(gpu=gpu).spawn(cfg)
-    print(f"spawned {cfg['stage']} steer-{cfg['model'].split('/')[-1]}-{cfg['tag']}: {call.object_id}")
+    print(f"spawned {cfg['stage']} {run_name(cfg['model'], cfg['tag'], cfg.get('revision', ''))}: {call.object_id}")
 
 
 def ints(s):
@@ -1525,7 +1540,7 @@ def trace_diag(model: str, thinking: str, tag: str = "main", condition: str = "u
 
 @app.local_entrypoint()
 def decision(model: str, harness_tag: str, thinking: str = "native", tag: str = "decision",
-             transfer_run: str = TRANSFER_RUN, pre_run: str = "", layers: str = "",
+             transfer_run: str = "", pre_run: str = "", layers: str = "",
              alphas: str = ",".join(map(str, DECISION_ALPHAS)), gpu: str = "H200",
              n_eval_cell: int = 150, chunk: int = 20, kv_gb: float = 40.0, max_rows: int = 256):
     """--pre-run: pre-trace run whose `real` is V_pre and whose eval_items.json is reused. --layers default:
@@ -1533,7 +1548,7 @@ def decision(model: str, harness_tag: str, thinking: str = "native", tag: str = 
     ~64 GB of the H200's 141)."""
     assert thinking in ("native", "on"), "the decision point follows a reasoning trace"
     spawn(gpu, stage="decision", model=model, thinking=thinking, tag=tag, harness_tag=harness_tag,
-          harness=f"/results/{harness_tag}", transfer_run=transfer_run, transfer=f"/results/{transfer_run}/vectors.pt",
+          harness=f"/results/{harness_tag}", transfer_run=transfer_run, transfer=transfer_path(transfer_run),
           pre_run=f"/results/{pre_run}" if pre_run else "",
           pre_vectors=f"/results/{pre_run}/vectors.pt" if pre_run else "",
           layers=ints(layers), alphas=ints(alphas), n_eval_cell=n_eval_cell, chunk=chunk, kv_gb=kv_gb,
@@ -1541,25 +1556,28 @@ def decision(model: str, harness_tag: str, thinking: str = "native", tag: str = 
 
 
 @app.local_entrypoint()
-def paradigm(model: str, source_tag: str, tag: str = "paradigm", steps: str = "1", transfer_run: str = TRANSFER_RUN,
-             gpu: str = "H200", limit: int = 0, shard: str = "", kv_gb: float = 40.0, max_rows: int = 64,
-             plan: str = "", vectors_run: str = "", harness_tag: str = ""):
+def paradigm(model: str, source_tag: str, tag: str = "paradigm", steps: str = "1", revision: str = "",
+             transfer_run: str = "", gpu: str = "H200", limit: int = 0, shard: str = "", kv_gb: float = 40.0,
+             max_rows: int = 64, plan: str = "", vectors_run: str = "", harness_tag: str = ""):
     """specs/PARADIGM-STEERING-SPEC.md on the stored texts of the commit_abstain run --source-tag (layout a), rendered
-    with its thinking mode. --steps: any of 1, 2, 3 (Step 0 runs whenever its outputs are missing; Step 4 is
-    analysis only, analyze_steering.py --paradigm). --limit N: only the first N not-yet-done Step 2/3 conditions
-    (timing). --shard i/n: Step 2/3 conditions with index mod n == i. --kv-gb: memory for the per-row caches and
-    activations; --max-rows: conditions per item pass (Steps 2/3: also conditions grouped per sweep over the items).
+    with its thinking mode. --revision: HF branch of an intermediate checkpoint (the source run's). --steps: any of
+    1, 2, 3, or 0 for Step 0 alone (Step 0 runs whenever its outputs are missing; Step 4 is analysis only,
+    analyze_steering.py --paradigm). --transfer-run: a volume run whose vectors.pt replaces the shipped V_transfer.
+    --limit N: only the first N not-yet-done Step 2/3 conditions (timing). --shard i/n: Step 2/3 conditions with
+    index mod n == i. --kv-gb: memory for the per-row caches and activations; --max-rows: conditions per item pass
+    (Steps 2/3: also conditions grouped per sweep over the items).
     --plan readouts: specs/PARADIGM-READOUTS-SPEC.md, --steps A and / or B, vectors and eval items of --vectors-run
-    (default steer-<model>-paradigm), answer call from --harness-tag; --shard i/n then takes item chunks mod n."""
+    (default steer-<model>[_<revision>]-paradigm), answer call from --harness-tag; --shard i/n then takes item chunks
+    mod n."""
     assert not shard or len(shard.split("/")) == 2, "--shard i/n"
     assert plan in ("", "readouts"), "--plan readouts or nothing"
     if plan == "readouts":
-        vectors_run = vectors_run or f"steer-{model.split('/')[-1]}-paradigm"
-        assert f"steer-{model.split('/')[-1]}-{tag}" != vectors_run, "--tag would write into the vectors run"
+        vectors_run = vectors_run or run_name(model, "paradigm", revision)
+        assert run_name(model, tag, revision) != vectors_run, "--tag would write into the vectors run"
         assert set(steps.split(",")) <= {"A", "B"}, "--plan readouts takes --steps A, B or A,B"
         assert harness_tag, "--plan readouts needs --harness-tag (the harness run the source took its Phase 1 from)"
     spawn(gpu, stage="paradigm", model=model, tag=tag, source_tag=source_tag,
-          source=f"/results/{source_tag}", steps=steps, transfer_run=transfer_run,
-          transfer=f"/results/{transfer_run}/vectors.pt", limit=limit, shard=shard, kv_gb=kv_gb, max_rows=max_rows,
+          source=f"/results/{source_tag}", steps=steps, transfer_run=transfer_run, revision=revision,
+          transfer=transfer_path(transfer_run), limit=limit, shard=shard, kv_gb=kv_gb, max_rows=max_rows,
           **(dict(plan=plan, vectors_run=vectors_run, vectors_run_dir=f"/results/{vectors_run}",
                   harness_tag=harness_tag, harness=f"/results/{harness_tag}") if plan else {}))

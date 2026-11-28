@@ -588,7 +588,8 @@ def fake_paradigm_source(model, tok, n, path):
             ex = dict(p2=texts["commit"][1], p1b=texts["conf"][1].removesuffix(sm.CONF_PREFIX))
     path.mkdir(parents=True)
     pd.DataFrame(rows).to_csv(path / "paradigm.csv", index=False)
-    (path / "params.json").write_text(json.dumps(dict(thinking="native", rendered_examples=dict(a=ex))))
+    (path / "params.json").write_text(json.dumps(dict(model=MODEL, revision=None, thinking="native",
+                                                      rendered_examples=dict(a=ex))))
 
 
 def test_paradigm(model, tok):
@@ -604,7 +605,7 @@ def test_paradigm(model, tok):
                root / "transfer.pt")
     run = root / "steer-Qwen3-0.6B-paradigm"
     run.mkdir()
-    cfg = dict(PARADIGM_TEST, source=str(root / "source"), transfer=str(root / "transfer.pt"), steps="0,1,2,3,4",
+    cfg = dict(PARADIGM_TEST, model=MODEL, source=str(root / "source"), transfer=str(root / "transfer.pt"), steps="0,1,2,3,4",
                kv_gb=0.05, max_rows=64, shard="", limit=0)
     t0 = time.time()
     sm.run_paradigm(model, tok, run, cfg)
@@ -804,7 +805,7 @@ def test_readouts(model):
     vr = fake_readouts_inputs(model, tok, root, 8, evals)
     run = root / "steer-Qwen3-0.6B-readouts"
     run.mkdir()
-    cfg = dict(PARADIGM_TEST, source=str(root / "source"), plan="readouts", vectors_run_dir=str(vr),
+    cfg = dict(PARADIGM_TEST, model=MODEL, source=str(root / "source"), plan="readouts", vectors_run_dir=str(vr),
                harness=str(root / "harness"), steps="A,B", kv_gb=0.05, max_rows=64, shard="")
     try:
         sm.run_paradigm(model, tok, vr, cfg)
@@ -891,8 +892,26 @@ def test_readouts(model):
     return run
 
 
+def test_shipped_transfer():
+    """The repo's V_transfer file is the Instruct run's vectors (real, shuffled), and unit-normalised it is the
+    V_transfer of the RL 2300 paradigm run (checked where those runs are on disk); run folders carry the revision."""
+    shipped = torch.load(sm.HERE / "data" / "vectors" / "olmo-3.1-32b-instruct-transfer.pt")
+    res = Path(__file__).parent / "results"
+    if (res / "steer-Olmo-3.1-32B-Instruct-main").exists():
+        t = torch.load(res / "steer-Olmo-3.1-32B-Instruct-main" / "vectors.pt")
+        assert all(torch.equal(shipped[k][L], t[k][L]) for k in ("real", "shuffled") for L in t["layers"])
+        p = torch.load(res / "steer-Olmo-3.1-32B-Think-paradigm" / "vectors.pt")
+        assert all(torch.allclose(p["V_transfer"][L], shipped["real"][L] / shipped["real"][L].norm()) for L in p["layers"])
+    assert sm.transfer_path("") == sm.TRANSFER_FILE and sm.TRANSFER_FILE.endswith("olmo-3.1-32b-instruct-transfer.pt")
+    assert sm.run_name("allenai/Olmo-3.1-32B-Think", "paradigm", "step_1900") == "steer-Olmo-3.1-32B-Think_step_1900-paradigm"
+    assert sm.run_name("allenai/Olmo-3.1-32B-Think", "paradigm") == "steer-Olmo-3.1-32B-Think-paradigm"
+    print(f"shipped V_transfer: layers {shipped['layers'][0]}-{shipped['layers'][-1]}, = the Instruct run's and the "
+          f"paradigm run's; run folders include the revision")
+
+
 if __name__ == "__main__":
     test_selection()
+    test_shipped_transfer()
     test_answer_prefix()
     test_chat_template_from()
     test_olmo_think_detection()

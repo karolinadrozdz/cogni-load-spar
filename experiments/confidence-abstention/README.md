@@ -36,6 +36,8 @@ list, the cached-weights volume, prefetch, batch launching, sweep statistics), t
 - `trace_labels/` — LLM-judge labelling of traces (below; `specs/TRACE-CLASSIFICATION-SPEC.md`)
 - `steering_modal.py`, `build_vector.py`, `analyze_steering.py`, `test_steering_local.py` — confidence steering
   (below; `specs/STEERING-SPEC.md`)
+- `STEERING.md` — how to rerun our steering paradigm (V_transfer, three calls, Runs A and B) on any Olmo-3 32B Think
+  checkpoint; the vector is `data/vectors/olmo-3.1-32b-instruct-transfer.pt`
 - `data/phase0_questions.csv`, `data/phase1_questions.csv` — the paper's calibration / main sets
   (SimpleQA 4-way MCQ with foils; `choice_1` is ground truth, shuffled at runtime with seed 1042)
 - `data/popqa_phase{0,1}_questions.csv` — PopQA in the same format (`--questions popqa`), built by
