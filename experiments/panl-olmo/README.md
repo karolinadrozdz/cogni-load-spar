@@ -34,6 +34,18 @@ modal run panl_modal.py::run --config configs/letters_rev.yaml   # reversed lett
 modal run panl_modal.py::run --config configs/numeric.yaml       # 0-100 scale, 2,000 items
 modal volume get panl-olmo numeric cache/ && python analyze.py configs/numeric.yaml
 python analyze_followups.py                               # per-class, reversed letters, rank R²
+
+# Phase 2 commit/abstain on the final model (results/minimal/commit.md)
+modal run panl_modal.py::commit                           # 3 prompt variants, A/B logits
+python analyze_commit.py configs/minimal.yaml             # -> commit_metrics.json
+
+# §6 pilot (results/s6_pilot.md): unique questions + option-B exemplars, then 4 cells
+python prepare_s6.py configs/s6_pilot_base_numeric.yaml
+for c in base_letters base_numeric inst_letters inst_numeric; do
+  modal run panl_modal.py::run --config configs/s6_pilot_$c.yaml
+  modal volume get panl-olmo s6_pilot_$c/behaviour.parquet results/s6_pilot_$c/
+done
+python analyze_s6_pilot.py                                # -> results/s6_pilot.json
 ```
 
 Probes use 5-fold CV grouped by question (TriviaQA repeats questions), and CIs bootstrap over questions.

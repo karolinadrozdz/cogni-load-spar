@@ -1,0 +1,20 @@
+{
+ "n": 200,
+ "pos_ok": 200,
+ "masked": 1,
+ "masked_tokens": {
+  "%\n": 1
+ },
+ "pos_reasons": {
+  "": 200
+ },
+ "accuracy": 0.495,
+ "acts_shape": [
+  200,
+  5,
+  33,
+  4096
+ ],
+ "retok_consistent": 200,
+ "mean_mass_labels": 0.9916729110479355
+}

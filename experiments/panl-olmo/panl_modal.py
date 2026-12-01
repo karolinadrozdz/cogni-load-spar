@@ -230,7 +230,9 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
     import numpy as np
     import pandas as pd
     import torch
-    from panl.common import (POSITIONS, answer_text, find_positions, grade, make_prompt, scale)
+    from panl.common import (POSITIONS, answer_text, find_positions, find_positions_plain, grade,
+                             make_prompt, scale)
+    plain = cfg.get("format") == "fewshot"
 
     torch.manual_seed(cfg["seed"])
     tok, model = _load(cfg)
@@ -248,7 +250,8 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
     mids = torch.tensor(sc["values"])
     bins = sc["bins"]
 
-    texts = [_render(tok, make_prompt(cfg["prompt"], it["question"])) for it in items]
+    texts = [it["prompt_text"] if plain else _render(tok, make_prompt(cfg["prompt"], it["question"]))
+             for it in items]
     gens = _masked_generate(tok, model, texts, cfg["max_answer_tokens"], banned,
                             {nl} | eos_ids)
 
@@ -256,15 +259,18 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
     for it, text, (a_ids, fstep, ftok) in zip(items, texts, gens):
         p_ids = tok.encode(text, add_special_tokens=False)
         a_tok = [dec[i] for i in a_ids]
-        pos = find_positions(a_tok, len(p_ids))
+        pos = (find_positions_plain if plain else find_positions)(a_tok, len(p_ids))
         ans = answer_text(tok.decode(a_ids))
+        full = p_ids + a_ids + conf_ids
+        retok = tok.encode(text + tok.decode(a_ids) + sc["suffix"], add_special_tokens=False)
         rows.append({"item": it["item"], "answer": ans, "correct": grade(ans, it["aliases"]),
                      "answer_tokens": a_tok, "answer_ids": a_ids, "pos_ok": pos["ok"],
-                     "pos_reason": pos["reason"],
+                     "pos_reason": pos["reason"], "retok_consistent": retok == full,
                      "masked": fstep is not None, "masked_step": fstep,
                      "masked_token": dec[ftok] if ftok is not None else None,
+                     "ex_values": it.get("ex_values"),
                      **{f"pos_{p}": pos.get(p, -1) for p in POSITIONS}})
-        seqs.append(p_ids + a_ids + conf_ids)
+        seqs.append(full)
 
     L = model.config.num_hidden_layers
     ok = [k for k, r in enumerate(rows) if r["pos_ok"]]
@@ -313,7 +319,9 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
     return {"n": len(rows), "pos_ok": len(ok), "masked": int(df.masked.sum()),
             "masked_tokens": df.masked_token.value_counts().to_dict(),
             "pos_reasons": df.pos_reason.value_counts().to_dict(),
-            "accuracy": float(df.correct.mean()), "acts_shape": list(acts.shape)}
+            "accuracy": float(df.correct.mean()), "acts_shape": list(acts.shape),
+            "retok_consistent": int(df.retok_consistent.sum()),
+            "mean_mass_labels": float(df.mass_labels.mean())}
 
 
 def _rebuild(tok, cfg, d, items, item_ids):
@@ -323,6 +331,7 @@ def _rebuild(tok, cfg, d, items, item_ids):
     any string that more than one id decodes to."""
     from panl.common import POSITIONS, make_prompt, scale
 
+    assert cfg.get("format", "chat") == "chat", "_rebuild renders chat prompts only"
     sc = scale(cfg["prompt"])
     conf_ids = tok.encode(sc["suffix"], add_special_tokens=False)
     by_item = {it["item"]: it for it in items}
@@ -559,14 +568,82 @@ def steer_fn(cfg: dict, items: list[dict], layers: list[int], n_steer: int = 300
     return out
 
 
+@app.function(gpu=GPU, volumes={"/cache": cache, "/vol": vol}, secrets=[hf_secret],
+              timeout=2 * 3600)
+def commit_fn(cfg: dict, items: list[dict], variants: list[str], batch: int = 32) -> dict:
+    """Paper 3's Phase 2 on a finished run: for every clean item, a fresh single-turn chat shows
+    the question and the model's own Phase 1 answer (no confidence rating) and asks it to commit
+    or abstain. One teacher-forced pass per prompt; read the first assistant token's distribution
+    over the letters A and B (bare and space-prefixed variants summed). No generation."""
+    import numpy as np
+    import pandas as pd
+    import torch
+    from panl.common import commit_prompt
+
+    src = Path("/vol") / cfg["run"]
+    d = pd.read_parquet(src / "behaviour.parquet").set_index("item")
+    act_items = np.load(src / "act_items.npy")
+    q = {it["item"]: it["question"] for it in items}
+    tok, model = _load(cfg)
+    ids_of = {L: [tok.convert_tokens_to_ids(t) for t in (L, "Ġ" + L)] for L in "AB"}
+    assert all(tok.unk_token_id not in v for v in ids_of.values())
+    out = {"items": act_items.tolist(), "variants": {}}
+    for var in variants:
+        texts, abst = [], None
+        for it in act_items:
+            user, abst = commit_prompt(var, q[int(it)], d.loc[it, "answer"])
+            texts.append(_render(tok, user))
+        pa, pb, top = [], [], []
+        for b in range(0, len(texts), batch):
+            enc = [tok.encode(t, add_special_tokens=False) for t in texts[b:b + batch]]
+            T = max(map(len, enc))
+            ids = torch.full((len(enc), T), tok.pad_token_id)
+            att = torch.zeros((len(enc), T), dtype=torch.long)
+            for j, e in enumerate(enc):
+                ids[j, :len(e)] = torch.tensor(e)
+                att[j, :len(e)] = 1
+            last = torch.tensor([len(e) - 1 for e in enc]).cuda()
+            with torch.no_grad():
+                lg = model(input_ids=ids.cuda(), attention_mask=att.cuda()).logits
+            pr = lg[torch.arange(len(enc)).cuda(), last].float().softmax(-1).cpu()
+            pa += pr[:, ids_of["A"]].sum(1).tolist()
+            pb += pr[:, ids_of["B"]].sum(1).tolist()
+            top += [tok.decode([int(t)]) for t in pr.argmax(-1)]
+        pa, pb = np.array(pa), np.array(pb)
+        p_abst = (pb if abst == "B" else pa) / (pa + pb)
+        out["variants"][var] = {"abstain_letter": abst, "p_A": pa.tolist(), "p_B": pb.tolist(),
+                                "p_abstain": p_abst.tolist(), "top_token": top,
+                                "rendered_example": texts[0]}
+        print(var, "abstain rate", float((p_abst > 0.5).mean()), "mass", float((pa + pb).mean()),
+              flush=True)
+    (src / "commit.json").write_text(json.dumps(out))
+    vol.commit()
+    return out
+
+
 def _cfg_items(config: str, n: int | None = None):
+    """Items for a config. `data.unique: true` reads the deduplicated set (prepare_s6.py);
+    `format: fewshot` attaches each item's plain-text prompt and its exemplar values."""
     import pandas as pd
     import yaml
+    from panl.common import fewshot_prompt
     cfg = yaml.safe_load(open(HERE / config))
     d = cfg["data"]
-    df = pd.read_parquet(HERE / "data" / f"triviaqa_{d['n_items']}_seed{d['seed']}.parquet")
+    name = (f"triviaqa_unique_seed{d['seed']}" if d.get("unique")
+            else f"triviaqa_{d['n_items']}_seed{d['seed']}")
+    df = pd.read_parquet(HERE / "data" / f"{name}.parquet")
     items = [{"item": int(r.item), "question": r.question, "aliases": list(r.aliases)}
              for r in df.itertuples()]
+    if cfg.get("format") == "fewshot":
+        ex = pd.read_parquet(HERE / "data" / f"s6_exemplars_seed{d['seed']}.parquet")
+        ex = ex.set_index("item")
+        items = [it for it in items if it["item"] in ex.index]
+        for it in items:
+            r = ex.loc[it["item"]]
+            vals = [int(v) for v in r.ex_values]
+            it["prompt_text"] = fewshot_prompt(
+                cfg["prompt"], list(zip(r.ex_questions, r.ex_answers, vals)), it["question"])
+            it["ex_values"] = vals
     return cfg, items[:n] if n else items
 
 
@@ -594,6 +671,15 @@ def run(config: str = "configs/minimal.yaml", limit: int = 0):
     out.mkdir(parents=True, exist_ok=True)
     (out / "run_summary.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
+
+
+@app.local_entrypoint()
+def commit(config: str = "configs/minimal.yaml"):
+    """Phase 2 commit/abstain on a finished run's clean items (three prompt variants)."""
+    cfg, items = _cfg_items(config)
+    res = commit_fn.remote(cfg, items, ["neutral", "caution", "neutral_swap"])
+    (HERE / "results" / cfg["run"] / "commit.json").write_text(json.dumps(res))
+    print(res["variants"]["neutral"]["rendered_example"])
 
 
 @app.local_entrypoint()

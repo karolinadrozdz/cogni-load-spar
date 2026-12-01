@@ -1,0 +1,19 @@
+# §6 pilot cell: base model, 0-100 scale, plain-text few-shot option B, 200 unique questions.
+run: s6_pilot_base_numeric
+model: allenai/Olmo-3-1025-7B
+revision: a81bae42db3975be1671e27b9c9a56da1a9f980f
+dtype: bfloat16
+
+data:
+  repo: mandarjoshi/trivia_qa
+  revision: 0f7faf33a3908546c6fd5b73a660e0f8ff173c2f
+  file: rc.nocontext/validation-00000-of-00001.parquet
+  unique: true
+  seed: 0
+
+format: fewshot
+fewshot: {k: 8}
+prompt: numeric100
+n_run_items: 200
+max_answer_tokens: 32
+seed: 0

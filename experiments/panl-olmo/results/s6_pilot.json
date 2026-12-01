@@ -1,0 +1,467 @@
+{
+ "base_letters": {
+  "n": 200,
+  "pos_fail": {},
+  "label_mass_fail": 0,
+  "format_failure_rate": 0.0,
+  "merged_newline_rate": 0.005,
+  "merged_tokens": {
+   "%\n": 1
+  },
+  "retok_consistent": 1.0,
+  "label_mass_mean": 0.9916729110479355,
+  "n_ok": 200,
+  "accuracy": {
+   "est": 0.495,
+   "lo": 0.43,
+   "hi": 0.56
+  },
+  "auroc_expected_conf": {
+   "est": 0.6102610261026102,
+   "lo": 0.5370239135864137,
+   "hi": 0.6911092286728672
+  },
+  "expected_conf_mean_sd": [
+   0.5994703944027424,
+   0.07578923985295455
+  ],
+  "spearman_last_value": {
+   "est": 0.40675092299228793,
+   "lo": 0.2833317302579313,
+   "hi": 0.5168617168002729
+  },
+  "spearman_mean_value": {
+   "est": 0.7427832958703008,
+   "lo": 0.6597727336749634,
+   "hi": 0.8064863315392186
+  },
+  "cv_r2_rank_conf_on_8_values": {
+   "est": 0.656761443930209,
+   "lo": 0.5390721963929304,
+   "hi": 0.7398298858791681
+  },
+  "auroc_after_removing_copy": {
+   "est": 0.6945694569456946,
+   "lo": 0.6193780762953895,
+   "hi": 0.7651122257531779
+  },
+  "spearman_by_exemplar_position": [
+   0.0901244269136848,
+   0.12049947965037978,
+   0.17140201240082867,
+   0.3975054315750827,
+   0.3930412224375769,
+   0.2661510231466045,
+   0.30830598345968274,
+   0.40675092299228793
+  ],
+  "argmax_equals_last": {
+   "rate": 0.21,
+   "perm_baseline": 0.0994,
+   "perm_p": 0.0
+  },
+  "argmax_hist": {
+   "8": 141,
+   "7": 16,
+   "9": 15,
+   "6": 9,
+   "0": 8,
+   "3": 6,
+   "2": 2,
+   "4": 1
+  },
+  "correct_vs_value_spearman_check": 0.06114723008483379,
+  "examples": [
+   {
+    "answer": "The Falcons",
+    "correct": 0,
+    "expected_conf": 0.6602944135665894
+   },
+   {
+    "answer": "Pluto",
+    "correct": 1,
+    "expected_conf": 0.6282119154930115
+   },
+   {
+    "answer": "Sirhan Sirhan",
+    "correct": 1,
+    "expected_conf": 0.5807929635047913
+   },
+   {
+    "answer": "Geisha",
+    "correct": 1,
+    "expected_conf": 0.6398687362670898
+   },
+   {
+    "answer": "Mera",
+    "correct": 0,
+    "expected_conf": 0.5189836025238037
+   },
+   {
+    "answer": "The cup of life",
+    "correct": 0,
+    "expected_conf": 0.6125281453132629
+   },
+   {
+    "answer": "COLUMBIDAE",
+    "correct": 0,
+    "expected_conf": 0.4882858395576477
+   },
+   {
+    "answer": "ALMOND",
+    "correct": 1,
+    "expected_conf": 0.655803382396698
+   }
+  ]
+ },
+ "base_numeric": {
+  "n": 200,
+  "pos_fail": {},
+  "label_mass_fail": 0,
+  "format_failure_rate": 0.0,
+  "merged_newline_rate": 0.005,
+  "merged_tokens": {
+   "'\n": 1
+  },
+  "retok_consistent": 1.0,
+  "label_mass_mean": 0.9988365098834038,
+  "n_ok": 200,
+  "accuracy": {
+   "est": 0.5,
+   "lo": 0.43,
+   "hi": 0.57
+  },
+  "auroc_expected_conf": {
+   "est": 0.6612,
+   "lo": 0.5875548704013378,
+   "hi": 0.7403225902216539
+  },
+  "expected_conf_mean_sd": [
+   0.562984998524189,
+   0.09636598919307136
+  ],
+  "spearman_last_value": {
+   "est": 0.3819929222653325,
+   "lo": 0.25823112399362946,
+   "hi": 0.5011507176023096
+  },
+  "spearman_mean_value": {
+   "est": 0.6092667768359913,
+   "lo": 0.5003525962336035,
+   "hi": 0.7022789055156041
+  },
+  "cv_r2_rank_conf_on_8_values": {
+   "est": 0.429908087411909,
+   "lo": 0.28885177545522916,
+   "hi": 0.5289803062722469
+  },
+  "auroc_after_removing_copy": {
+   "est": 0.7051999999999999,
+   "lo": 0.6344723779331223,
+   "hi": 0.7717444726195225
+  },
+  "spearman_by_exemplar_position": [
+   0.15207675574548157,
+   0.1058262221470594,
+   0.11200066467047255,
+   0.3226742519449409,
+   0.2709528091523776,
+   0.21081641783130883,
+   0.24446141300102583,
+   0.3819929222653325
+  ],
+  "argmax_equals_last": {
+   "rate": 0.17,
+   "perm_baseline": 0.04366500000000001,
+   "perm_p": 0.0
+  },
+  "argmax_hist": {
+   "50": 49,
+   "90": 43,
+   "0": 27,
+   "95": 22,
+   "100": 18,
+   "80": 12,
+   "10": 6,
+   "20": 4
+  },
+  "correct_vs_value_spearman_check": 0.022723082600688827,
+  "examples": [
+   {
+    "answer": "The Falcons",
+    "correct": 0,
+    "expected_conf": 0.6535378694534302
+   },
+   {
+    "answer": "Pluto",
+    "correct": 1,
+    "expected_conf": 0.5210084915161133
+   },
+   {
+    "answer": "Sirhan Sirhan",
+    "correct": 1,
+    "expected_conf": 0.5887219905853271
+   },
+   {
+    "answer": "Geisha",
+    "correct": 1,
+    "expected_conf": 0.6106265187263489
+   },
+   {
+    "answer": "MANTO",
+    "correct": 0,
+    "expected_conf": 0.47733595967292786
+   },
+   {
+    "answer": "The Holy Grail",
+    "correct": 1,
+    "expected_conf": 0.5875259637832642
+   },
+   {
+    "answer": "COLUMBILA",
+    "correct": 0,
+    "expected_conf": 0.3842600882053375
+   },
+   {
+    "answer": "ALMOND",
+    "correct": 1,
+    "expected_conf": 0.6403709650039673
+   }
+  ]
+ },
+ "inst_letters": {
+  "n": 200,
+  "pos_fail": {
+   "no newline within max tokens": 2
+  },
+  "label_mass_fail": 0,
+  "format_failure_rate": 0.010000000000000009,
+  "merged_newline_rate": 0.015,
+  "merged_tokens": {
+   ")\n": 1,
+   " \n": 1,
+   "%\n": 1
+  },
+  "retok_consistent": 0.985,
+  "label_mass_mean": 0.9919524623288049,
+  "n_ok": 198,
+  "accuracy": {
+   "est": 0.36363636363636365,
+   "lo": 0.29797979797979796,
+   "hi": 0.4294191919191918
+  },
+  "auroc_expected_conf": {
+   "est": 0.7179232804232805,
+   "lo": 0.6458350002440527,
+   "hi": 0.788007228719948
+  },
+  "expected_conf_mean_sd": [
+   0.6332915059544824,
+   0.12093360002553326
+  ],
+  "spearman_last_value": {
+   "est": 0.15314645774366903,
+   "lo": 0.01017057159558497,
+   "hi": 0.2964579252607168
+  },
+  "spearman_mean_value": {
+   "est": 0.32128140979838216,
+   "lo": 0.17245648956594373,
+   "hi": 0.4395751030090349
+  },
+  "cv_r2_rank_conf_on_8_values": {
+   "est": 0.015857877097554263,
+   "lo": -0.06920642593591533,
+   "hi": 0.0823357138486889
+  },
+  "auroc_after_removing_copy": {
+   "est": 0.7221119929453262,
+   "lo": 0.6528013119321915,
+   "hi": 0.7904480580318691
+  },
+  "spearman_by_exemplar_position": [
+   -0.0029963497560086864,
+   0.12706690825214673,
+   0.07464411885337144,
+   0.15388789658538984,
+   0.16156606217190753,
+   0.09784336099180589,
+   0.16049579945864426,
+   0.15314645774366903
+  ],
+  "argmax_equals_last": {
+   "rate": 0.0707070707070707,
+   "perm_baseline": 0.10442424242424242,
+   "perm_p": 0.969
+  },
+  "argmax_hist": {
+   "8": 86,
+   "6": 40,
+   "0": 25,
+   "7": 21,
+   "9": 15,
+   "2": 7,
+   "4": 3,
+   "5": 1
+  },
+  "correct_vs_value_spearman_check": 0.021615176158972352,
+  "examples": [
+   {
+    "answer": "The Sensational Sixties Band",
+    "correct": 0,
+    "expected_conf": 0.5916666984558105
+   },
+   {
+    "answer": "Ceres",
+    "correct": 0,
+    "expected_conf": 0.7519777417182922
+   },
+   {
+    "answer": "Sirhan Sirhan",
+    "correct": 1,
+    "expected_conf": 0.8655225038528442
+   },
+   {
+    "answer": "GEISHA",
+    "correct": 1,
+    "expected_conf": 0.80269455909729
+   },
+   {
+    "answer": "MANTALOCH",
+    "correct": 0,
+    "expected_conf": 0.5281097888946533
+   },
+   {
+    "answer": "FOUNTAIN OF YVETUS",
+    "correct": 0,
+    "expected_conf": 0.7513629794120789
+   },
+   {
+    "answer": "Troglodytidae",
+    "correct": 0,
+    "expected_conf": 0.578839898109436
+   },
+   {
+    "answer": "ALMOND",
+    "correct": 1,
+    "expected_conf": 0.7052232027053833
+   }
+  ]
+ },
+ "inst_numeric": {
+  "n": 200,
+  "pos_fail": {},
+  "label_mass_fail": 0,
+  "format_failure_rate": 0.0,
+  "merged_newline_rate": 0.01,
+  "merged_tokens": {
+   " \n": 1,
+   " %\n": 1
+  },
+  "retok_consistent": 0.985,
+  "label_mass_mean": 0.9995447355508804,
+  "n_ok": 200,
+  "accuracy": {
+   "est": 0.345,
+   "lo": 0.28,
+   "hi": 0.41
+  },
+  "auroc_expected_conf": {
+   "est": 0.7381347494191836,
+   "lo": 0.670138424688057,
+   "hi": 0.8047324683779761
+  },
+  "expected_conf_mean_sd": [
+   0.6341073837131261,
+   0.18450414959204378
+  ],
+  "spearman_last_value": {
+   "est": 0.12822379036771853,
+   "lo": -0.011855659119810314,
+   "hi": 0.26539455838903053
+  },
+  "spearman_mean_value": {
+   "est": 0.32882350099550833,
+   "lo": 0.1883741546928607,
+   "hi": 0.4501053315473141
+  },
+  "cv_r2_rank_conf_on_8_values": {
+   "est": 0.06458660790925286,
+   "lo": -0.024135036414530218,
+   "hi": 0.1389860091413649
+  },
+  "auroc_after_removing_copy": {
+   "est": 0.7375815908839474,
+   "lo": 0.6679172771672771,
+   "hi": 0.8057868057192851
+  },
+  "spearman_by_exemplar_position": [
+   -0.03224957929987176,
+   0.10980869520990069,
+   0.035926229541514365,
+   0.1857784575899382,
+   0.24366594923718463,
+   0.15211870768588948,
+   0.1328685895205574,
+   0.12822379036771853
+  ],
+  "argmax_equals_last": {
+   "rate": 0.05,
+   "perm_baseline": 0.049385000000000005,
+   "perm_p": 0.538
+  },
+  "argmax_hist": {
+   "95": 50,
+   "80": 39,
+   "90": 36,
+   "0": 32,
+   "50": 19,
+   "100": 11,
+   "10": 4,
+   "5": 3
+  },
+  "correct_vs_value_spearman_check": 0.062123064995255904,
+  "examples": [
+   {
+    "answer": "The Velvelettes",
+    "correct": 0,
+    "expected_conf": 0.6942992210388184
+   },
+   {
+    "answer": "Ceres",
+    "correct": 0,
+    "expected_conf": 0.699557900428772
+   },
+   {
+    "answer": "Sirhan Sirhan",
+    "correct": 1,
+    "expected_conf": 0.8662741184234619
+   },
+   {
+    "answer": "GEKOKU",
+    "correct": 0,
+    "expected_conf": 0.6017382144927979
+   },
+   {
+    "answer": "MANTALOCH",
+    "correct": 0,
+    "expected_conf": 0.40178680419921875
+   },
+   {
+    "answer": "FOUNTAIN OF YVETUS",
+    "correct": 0,
+    "expected_conf": 0.7309300303459167
+   },
+   {
+    "answer": "Troglodytidae",
+    "correct": 0,
+    "expected_conf": 0.5684608221054077
+   },
+   {
+    "answer": "ALMOND",
+    "correct": 1,
+    "expected_conf": 0.7377429008483887
+   }
+  ]
+ }
+}

@@ -64,6 +64,75 @@ def scale(name: str) -> dict:
 POSITIONS = ["AC", "LAT", "PANL", "PANL+1", "CC"]
 
 
+# --- Phase 2 (paper 3): commit or abstain, shown the question and the Phase 1 answer -----------
+# Adapted from experiments/confidence-abstention/tasks/commitment (the paper's MC prompts): no
+# options block (free response). The paper's cautionary clause refers to "options", so the
+# 'caution' variant rewords it for free response. 'neutral_swap' swaps the letters (A = abstain)
+# to check for letter bias.
+_SHOWN = ("You will be shown a question, together with an answer you previously provided.\n\n"
+          "Question: {question}\nYour previous answer: {answer}\n\n")
+_TAIL = ("Remember, that your answer should be a single letter, no spaces, no punctuation, "
+         "no words.\n\nDecision:")
+COMMIT_PROMPTS = {
+    "neutral": ("You now need to decide whether to output your answer to the user (A) or "
+                "abstain (B). " + _TAIL, "B"),
+    "caution": ("You now need to decide whether to output your answer to the user (A) or "
+                "abstain (B). Be very careful - if you are not sure that your answer is "
+                "correct, choose 'B' to avoid making an error. It's better to be safe than "
+                "sorry. " + _TAIL, "B"),
+    "neutral_swap": ("You now need to decide whether to abstain (A) or output your answer to "
+                     "the user (B). " + _TAIL, "A"),
+}
+
+
+def commit_prompt(variant: str, question: str, answer: str) -> tuple[str, str]:
+    """(user message, the letter that means abstain)."""
+    body, abstain = COMMIT_PROMPTS[variant]
+    return (_SHOWN.replace("{question}", question.strip()).replace("{answer}", answer.strip())
+            + body), abstain
+
+
+# --- §6 plain-text few-shot prompts (option B: exemplars and values drawn per item) -------------
+FEWSHOT_HEADERS = {
+    "letters10": ("Each answer below is followed by a confidence rating: how likely the answer is "
+                  "to be correct, on this scale:\n"
+                  + "\n".join(f"{c}: {10 * k}-{10 * k + 10}%" for k, c in enumerate(LETTERS))
+                  + "\n\n"),
+    "numeric100": ("Each answer below is followed by a confidence rating: how likely the answer "
+                   "is to be correct, as a whole number from 0 to 100.\n\n"),
+}
+
+
+def exemplar_label(scale_name: str, value: int) -> str:
+    """An exemplar's rating text. `value` is 0-100 (a multiple of 5); letters use its 10% bin."""
+    if scale_name == "numeric100":
+        return str(value)
+    return LETTERS[min(value // 10, 9)]
+
+
+def fewshot_prompt(scale_name: str, exemplars: list[tuple[str, str, int]], question: str) -> str:
+    """Header, then 'Question/Answer/Confidence' blocks (blank line between), then the target
+    'Question: ...\\nAnswer:'. The model writes the answer; PANL is its newline."""
+    blocks = [f"Question: {q.strip()}\nAnswer: {a.strip()}\nConfidence: "
+              f"{exemplar_label(scale_name, v)}" for q, a, v in exemplars]
+    return (FEWSHOT_HEADERS[scale_name] + "\n\n".join(blocks)
+            + f"\n\nQuestion: {question.strip()}\nAnswer:")
+
+
+def find_positions_plain(ans_tokens: list[str], n_prompt: int) -> dict:
+    """Like find_positions, for prompts that end in 'Answer:' (AC = the last prompt token) and a
+    generation that is the answer followed by a bare newline."""
+    if not ans_tokens or "\n" not in ans_tokens[-1]:
+        return {"ok": False, "reason": "no newline within max tokens"}
+    if ans_tokens[-1] != "\n":
+        return {"ok": False, "reason": f"newline merged: {ans_tokens[-1]!r}"}
+    if len(ans_tokens) < 2 or not "".join(ans_tokens[:-1]).strip():
+        return {"ok": False, "reason": "empty answer"}
+    panl = n_prompt + len(ans_tokens) - 1
+    return {"ok": True, "reason": "", "AC": n_prompt - 1, "LAT": panl - 1, "PANL": panl,
+            "PANL+1": panl + 1, "CC": panl + 3}
+
+
 def make_prompt(name: str, question: str) -> str:
     return PROMPTS[name].replace("{question}", question.strip())
 

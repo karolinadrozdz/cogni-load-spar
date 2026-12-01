@@ -77,6 +77,32 @@ Each entry: what the brief assumed, what we found, how we found it.
 - The prompt wording changes the answers (12% differ under reversed letters, 27% under numeric)
   and the merged-newline rate (9.9% letters, 21.5% numeric).
 
+## Decisions (2026-12-01, after the follow-ups)
+
+- Criterion 1's class-share test is dropped. Expected confidence is analysed on ranks everywhere. The
+  per-checkpoint sanity check is AUROC(expected conf → correct) > 0.60.
+- Sample unique questions from now on (`prepare_s6.py`).
+- No more causal tests on the final 7B model for now.
+
+## Phase 2 commit/abstain (results/minimal/commit.md)
+
+- Paper 3's prompts are multiple choice. For free-response TriviaQA the options block is dropped. The
+  cautionary clause ("NO correct answer among the options") is reworded, so it is not the
+  paper's exact wording.
+- **Letter bias in the A/B decision**: swapping which letter means abstain changes the abstention rate from
+  23.8% to 10.0%. Also unexplained: the cautionary prompt abstains *less* than the neutral one.
+
+## §6 plain-text pilot (results/s6_pilot.md)
+
+- Base and Instruct tokenizers give identical ids on plain text. They differ only in 10 unused
+  special tokens (ids 100266–100275), and neither adds a BOS token.
+- The base model copies the exemplar confidence values heavily (R² 0.43–0.66). The final model
+  barely does. With option B the copied part can be removed, after which base AUROC is 0.70.
+- In plain text the final model's accuracy falls to 0.35 (base 0.50 on the same items), and its
+  ratings use the whole scale (no saturation). Merged newlines are rare (≤ 1.5%).
+- Some TriviaQA gold answers are in capitals, and models copy that style. Grading ignores case, so
+  it only affects re-tokenization (3 items).
+
 ## Grader
 
 - Strict normalized exact match (TriviaQA's official normalisation) misses partial-name answers,

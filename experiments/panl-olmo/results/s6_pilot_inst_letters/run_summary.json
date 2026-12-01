@@ -1,0 +1,23 @@
+{
+ "n": 200,
+ "pos_ok": 198,
+ "masked": 3,
+ "masked_tokens": {
+  ")\n": 1,
+  " \n": 1,
+  "%\n": 1
+ },
+ "pos_reasons": {
+  "": 198,
+  "no newline within max tokens": 2
+ },
+ "accuracy": 0.36,
+ "acts_shape": [
+  198,
+  5,
+  33,
+  4096
+ ],
+ "retok_consistent": 197,
+ "mean_mass_labels": 0.9919524623288049
+}
