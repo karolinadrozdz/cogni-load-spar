@@ -1,0 +1,30 @@
+# First 20 items with a clean PANL (positions marked). 'masked' = the unmasked model would have emitted the shown merged token.
+
+  0                  ['Answer'] [':']<AC> [' Anything'] [' Goes']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  1                  ['Answer'] [':']<AC> [' Hor'] ['at'] ['ia'] [' Nelson']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  2                  ['Answer'] [':']<AC> [' theater']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  4                  ['Answer'] [':']<AC> [' Captain'] [' America']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  5                  ['Answer'] [':']<AC> [' L'] ['ancel'] ['ot']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  6                  ['Answer'] [':']<AC> [' Sh'] ['ose'] ['i'] [' K'] ['ita']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  7                  ['Answer'] [':']<AC> [' Wyoming']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  8                  ['Answer'] [':']<AC> [' too'] [' long'] [';'] [' didn'] ["'t"] [' read']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+  9                  ['Answer'] [':']<AC> [' erg'] ['o']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 10                  ['Answer'] [':']<AC> [' Bh'] ['utan']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 11                  ['Answer'] [':']<AC> [' Tanzania']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 12                  ['Answer'] [':']<AC> [' shoes']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 13                  ['Answer'] [':']<AC> [' lions']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 14                  ['Answer'] [':']<AC> [' Bear']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 15                  ['Answer'] [':']<AC> [' Spice'] [' Islands']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 16                  ['Answer'] [':']<AC> [' Kent']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 17                  ['Answer'] [':']<AC> [' '] ['81']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 18                  ['Answer'] [':']<AC> [' S'] ['edge'] ['field']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 19                  ['Answer'] [':']<AC> [' Czech'] [' Republic']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+ 20                  ['Answer'] [':']<AC> [' L'] ['us'] ['it'] ['ania']<LAT> ['\n']<PANL> ['Conf']<PANL+1> ['idence'] [':']<CC>
+
+# Excluded example (no bare newline within 32 tokens after masking '.
+'):
+
+  3 masked('.\n') ['Answer'] [':'] [' William'] [' H'] ['.'] [' Dr'] ['aper'] [' Jr'] ['.'] [' ('] ['or'] [' Dr'] ['.'] [' William'] [' H'] ['.'] [' Dr'] ['aper'] [' Jr'] ['.,'] [' but'] [' commonly'] [' just'] [' Dr'] ['aper'] [' Jr'] ['.'] [' in'] [' this'] [' context'] [';'] [' however']
+
+# Excluded items by unmasked merged token:
+{')\n': 11, nan: 6, '  \n': 2, '"\n': 2, '.\n': 1, "'\n": 1, '?\n': 1}

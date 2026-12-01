@@ -1,0 +1,25 @@
+{
+ "n": 2000,
+ "pos_ok": 1976,
+ "masked": 197,
+ "masked_tokens": {
+  "  \n": 171,
+  ")\n": 15,
+  "\"\n": 5,
+  ".\n": 3,
+  "'\n": 1,
+  "!\n": 1,
+  "?\n": 1
+ },
+ "pos_reasons": {
+  "": 1976,
+  "no newline within max tokens": 24
+ },
+ "accuracy": 0.427,
+ "acts_shape": [
+  1976,
+  5,
+  33,
+  4096
+ ]
+}

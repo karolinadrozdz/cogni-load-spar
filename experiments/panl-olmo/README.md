@@ -1,0 +1,37 @@
+# PANL on Olmo 3: tracing the post-answer confidence state through post-training
+
+PROJECT_BRIEF §5, the minimal experiment. It asks whether the post-answer-newline (PANL)
+confidence cache of Kumaran et al. (arXiv 2603.17839) exists in `allenai/Olmo-3-7B-Instruct`.
+Result: [results/minimal/report.md](results/minimal/report.md). Brief vs reality: [NOTES.md](NOTES.md).
+
+## Environment and hardware
+
+- GPU: Modal, one **H100 80GB** per job (no local GPU). The Modal workspace is the active profile
+  (`ajavadov99`). It needs a `huggingface` secret. The volumes `panl-hf-cache` (weights) and
+  `panl-olmo` (outputs) are created on first use.
+- GPU image (pinned in `panl_modal.py`): Python 3.12, torch 2.8.0, transformers 4.57.6,
+  accelerate 1.10.1, numpy 2.2.6, pandas 2.3.3.
+- Local analysis: the repo's `.venv` (numpy, pandas, scikit-learn, scipy, matplotlib, pyyaml, modal).
+- Model and dataset revisions are pinned in `configs/minimal.yaml` (one config per run). All
+  seeds are 0, except the hand-check sample (seed 1).
+
+## Reproduce (from `experiments/panl-olmo/`)
+
+```bash
+python prepare_data.py configs/minimal.yaml               # data/triviaqa_2000_seed0.parquet
+modal run panl_modal.py::pilot                            # step 1: tokenization pilot (50 items)
+modal run panl_modal.py::run                              # steps 2-3: behaviour + activations -> volume
+modal run panl_modal.py::steer                            # step 5: steering sweep (reads the volume)
+modal volume get panl-olmo minimal cache/                 # ~2.7 GB of activations
+python analyze.py configs/minimal.yaml                    # steps 2 & 4 -> results/minimal/metrics.json, figures
+python analyze_steering.py configs/minimal.yaml           # step 5 -> steering_metrics.json, figure
+```
+
+## Layout
+
+- `panl/common.py`: prompt, grader (TriviaQA's official normalisation, exact match), positions.
+  This is pure Python.
+- `panl_modal.py`: the GPU jobs. Answer decoding is greedy and masks merged-newline tokens (see
+  the report). Residuals are captured with forward hooks: slot 0 is the embeddings, slot l the
+  output of decoder layer l, with no final norm.
+- `analyze.py`, `analyze_steering.py`: every number and figure, from cached outputs only.

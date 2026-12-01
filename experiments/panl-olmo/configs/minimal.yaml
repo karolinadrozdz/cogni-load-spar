@@ -1,0 +1,17 @@
+# One config per run (PROJECT_BRIEF §4). §5 minimal experiment: PANL on the final Olmo 3 7B Instruct.
+run: minimal
+model: allenai/Olmo-3-7B-Instruct
+revision: 6e5971d9eba42665f5bd5a0fcf047f299ce1dccc   # HF commit, pinned 2026-12-01
+dtype: bfloat16
+
+data:
+  repo: mandarjoshi/trivia_qa
+  revision: 0f7faf33a3908546c6fd5b73a660e0f8ff173c2f
+  file: rc.nocontext/validation-00000-of-00001.parquet
+  n_items: 2000
+  seed: 0                  # np.random.default_rng(seed).permutation over the validation split
+
+prompt: letters10          # see panl/common.py: PROMPTS
+max_answer_tokens: 32      # greedy generation stops at the first newline-bearing token or here
+pilot_items: 50            # step 1 tokenization pilot (first 50 of the 2,000)
+seed: 0

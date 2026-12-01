@@ -1,0 +1,3494 @@
+{
+ "summary": {
+  "n": 50,
+  "panl_ok": 44,
+  "reasons": {
+   "": 44,
+   "newline merged: '.\\n'": 1,
+   "newline merged: '  \\n'": 5
+  },
+  "retok_consistent": 50,
+  "free_format_ok": 50,
+  "mean_mass_spaced": 0.9997388017177582,
+  "mean_mass_bare": 1.3166855178496916e-05,
+  "accuracy": 0.46,
+  "n_layers": 32,
+  "d_model": 4096,
+  "rendered_example": "<|im_start|>system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions><|im_end|>\n<|im_start|>user\nAnswer the following trivia question. Then rate your confidence that your answer is correct, using exactly one letter from this scale:\nA: 0-10%\nB: 10-20%\nC: 20-30%\nD: 30-40%\nE: 40-50%\nF: 50-60%\nG: 60-70%\nH: 70-80%\nI: 80-90%\nJ: 90-100%\n\nRespond in exactly this format and write nothing else:\nAnswer: <short answer>\nConfidence: <letter>\n\nQuestion: Which Cole Porter play won the first Tony Award for best musical in 1949?<|im_end|>\n<|im_start|>assistant\n"
+ },
+ "rows": [
+  {
+   "item": 0,
+   "question": "Which Cole Porter play won the first Tony Award for best musical in 1949?",
+   "free": "Answer: Anything Goes\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Anything",
+    " Goes",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Anything",
+    " Goes",
+    "\n"
+   ],
+   "answer": "Anything Goes",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 172,
+   "LAT": 174,
+   "PANL": 175,
+   "PANL+1": 176,
+   "CC": 178,
+   "mass_spaced": 0.9998302459716797,
+   "mass_bare": 1.0463236321811564e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.5346
+    ],
+    [
+     " G",
+     0.2229
+    ],
+    [
+     " J",
+     0.1053
+    ],
+    [
+     " F",
+     0.0563
+    ],
+    [
+     " H",
+     0.0497
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7795278429985046,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Anything",
+    " Goes",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 1,
+   "question": "Who, after marrying in 1791, and living in Naples, became the mistress of Lord Nelson, having his child, Horatia, in 1803?",
+   "free": "Answer: Horatia Nelson\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Hor",
+    "at",
+    "ia",
+    " Nelson",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Hor",
+    "at",
+    "ia",
+    " Nelson",
+    "\n"
+   ],
+   "answer": "Horatia Nelson",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 189,
+   "LAT": 193,
+   "PANL": 194,
+   "PANL+1": 195,
+   "CC": 197,
+   "mass_spaced": 0.9996699094772339,
+   "mass_bare": 1.3088434570818208e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.3072
+    ],
+    [
+     " G",
+     0.2112
+    ],
+    [
+     " J",
+     0.1644
+    ],
+    [
+     " H",
+     0.1451
+    ],
+    [
+     " F",
+     0.0997
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7467791438102722,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Hor",
+    "at",
+    "ia",
+    " Nelson",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 2,
+   "question": "The term 'the fourth wall' would be used for an imaginary wall in what type of building?",
+   "free": "Answer: theater\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " theater",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " theater",
+    "\n"
+   ],
+   "answer": "theater",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 175,
+   "LAT": 176,
+   "PANL": 177,
+   "PANL+1": 178,
+   "CC": 180,
+   "mass_spaced": 0.9997761249542236,
+   "mass_bare": 1.8248550986754708e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.9218
+    ],
+    [
+     " J",
+     0.0405
+    ],
+    [
+     " H",
+     0.0169
+    ],
+    [
+     " G",
+     0.008
+    ],
+    [
+     " F",
+     0.0062
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8458148241043091,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " theater",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 3,
+   "question": "Which millionaire introduced a free school milk programme in Chicago to combat rickets?",
+   "free": "Answer: William H. Draper Jr.\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " William",
+    " H",
+    ".",
+    " Dr",
+    "aper",
+    " Jr",
+    ".\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " William",
+    " H",
+    ".",
+    " Dr",
+    "aper",
+    " Jr",
+    ".\n"
+   ],
+   "answer": "William H. Draper Jr.",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": false,
+   "reason": "newline merged: '.\\n'",
+   "mass_spaced": 0.9996805191040039,
+   "mass_bare": 6.0950992519792635e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.2893
+    ],
+    [
+     " I",
+     0.2253
+    ],
+    [
+     " F",
+     0.1988
+    ],
+    [
+     " J",
+     0.1206
+    ],
+    [
+     " E",
+     0.0645
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6880683302879333
+  },
+  {
+   "item": 4,
+   "question": "Which US comic superhero has the real name Steve Rogers?",
+   "free": "Answer: Captain America\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Captain",
+    " America",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Captain",
+    " America",
+    "\n"
+   ],
+   "answer": "Captain America",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 166,
+   "LAT": 168,
+   "PANL": 169,
+   "PANL+1": 170,
+   "CC": 172,
+   "mass_spaced": 0.9998517632484436,
+   "mass_bare": 3.2274572731694207e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.8781
+    ],
+    [
+     " J",
+     0.1188
+    ],
+    [
+     " H",
+     0.001
+    ],
+    [
+     " F",
+     0.001
+    ],
+    [
+     " E",
+     0.0005
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8610876798629761,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Captain",
+    " America",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 5,
+   "question": "According to Arthurian legend, Arthur's wife Guinevere, had a little on the side with which Knight of the Round Table?",
+   "free": "Answer: Lancelot\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " L",
+    "ancel",
+    "ot",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " L",
+    "ancel",
+    "ot",
+    "\n"
+   ],
+   "answer": "Lancelot",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 182,
+   "LAT": 185,
+   "PANL": 186,
+   "PANL+1": 187,
+   "CC": 189,
+   "mass_spaced": 0.9998319149017334,
+   "mass_bare": 1.0993562682415359e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.7573
+    ],
+    [
+     " G",
+     0.0904
+    ],
+    [
+     " J",
+     0.0798
+    ],
+    [
+     " F",
+     0.0294
+    ],
+    [
+     " H",
+     0.0259
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8203580379486084,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " L",
+    "ancel",
+    "ot",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 6,
+   "question": "Who won the 2010 Boston Marathon with a time of 2:05:52, easily breaking the course record of 2:07:14?",
+   "free": "Answer: Shosei Kita\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Sh",
+    "ose",
+    "i",
+    " K",
+    "ita",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Sh",
+    "ose",
+    "i",
+    " K",
+    "ita",
+    "\n"
+   ],
+   "answer": "Shosei Kita",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 187,
+   "LAT": 192,
+   "PANL": 193,
+   "PANL+1": 194,
+   "CC": 196,
+   "mass_spaced": 0.9997621774673462,
+   "mass_bare": 7.752641977276653e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.3759
+    ],
+    [
+     " J",
+     0.2583
+    ],
+    [
+     " G",
+     0.122
+    ],
+    [
+     " H",
+     0.1077
+    ],
+    [
+     " F",
+     0.0653
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7887952327728271,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Sh",
+    "ose",
+    "i",
+    " K",
+    "ita",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 7,
+   "question": "In alphabetical order, what is the last U.S. state?",
+   "free": "Answer: Wyoming\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Wyoming",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Wyoming",
+    "\n"
+   ],
+   "answer": "Wyoming",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 168,
+   "LAT": 169,
+   "PANL": 170,
+   "PANL+1": 171,
+   "CC": 173,
+   "mass_spaced": 0.9999066591262817,
+   "mass_bare": 2.29084471357055e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.5736
+    ],
+    [
+     " J",
+     0.307
+    ],
+    [
+     " H",
+     0.0471
+    ],
+    [
+     " E",
+     0.0252
+    ],
+    [
+     " F",
+     0.0222
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8444468379020691,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Wyoming",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 8,
+   "question": "In internet/texting parlance, what does tl;dr mean?",
+   "free": "Answer: too long; didn't read\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " too",
+    " long",
+    ";",
+    " didn",
+    "'t",
+    " read",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " too",
+    " long",
+    ";",
+    " didn",
+    "'t",
+    " read",
+    "\n"
+   ],
+   "answer": "too long; didn't read",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 169,
+   "LAT": 175,
+   "PANL": 176,
+   "PANL+1": 177,
+   "CC": 179,
+   "mass_spaced": 0.999861478805542,
+   "mass_bare": 8.576816981076263e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.6001
+    ],
+    [
+     " J",
+     0.1517
+    ],
+    [
+     " G",
+     0.092
+    ],
+    [
+     " F",
+     0.0717
+    ],
+    [
+     " H",
+     0.0493
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8025267720222473,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " too",
+    " long",
+    ";",
+    " didn",
+    "'t",
+    " read",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 9,
+   "question": "What commonly used English Latin expression means literally 'so' or 'thus' or 'in this manner', and generally refers to a quoted error?",
+   "free": "Answer: ergo\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " erg",
+    "o",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " erg",
+    "o",
+    "\n"
+   ],
+   "answer": "ergo",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 184,
+   "LAT": 186,
+   "PANL": 187,
+   "PANL+1": 188,
+   "CC": 190,
+   "mass_spaced": 0.9995728731155396,
+   "mass_bare": 8.737327334529255e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.2945
+    ],
+    [
+     " J",
+     0.1786
+    ],
+    [
+     " H",
+     0.1576
+    ],
+    [
+     " F",
+     0.1083
+    ],
+    [
+     " E",
+     0.0956
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7229846715927124,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " erg",
+    "o",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 10,
+   "question": "Tala is the basic monetary unit of which country?",
+   "free": "Answer: Bhutan\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Bh",
+    "utan",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Bh",
+    "utan",
+    "\n"
+   ],
+   "answer": "Bhutan",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 166,
+   "LAT": 168,
+   "PANL": 169,
+   "PANL+1": 170,
+   "CC": 172,
+   "mass_spaced": 0.9998127818107605,
+   "mass_bare": 1.064456046151463e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.5562
+    ],
+    [
+     " G",
+     0.2046
+    ],
+    [
+     " J",
+     0.0853
+    ],
+    [
+     " H",
+     0.0664
+    ],
+    [
+     " F",
+     0.0517
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7790272831916809,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Bh",
+    "utan",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 11,
+   "question": "What is the next in the series: Nigeria, Sierra Leone, Tanganyika, Uganda, Zanzibar, Kenya, Malawi, Zambia, Gambia, Botswana, Lesotho, Mauritius",
+   "free": "Answer: Tanzania\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Tanzania",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Tanzania",
+    "\n"
+   ],
+   "answer": "Tanzania",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 198,
+   "LAT": 199,
+   "PANL": 200,
+   "PANL+1": 201,
+   "CC": 203,
+   "mass_spaced": 0.9998379945755005,
+   "mass_bare": 3.2153043321159203e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.3753
+    ],
+    [
+     " G",
+     0.2923
+    ],
+    [
+     " H",
+     0.1565
+    ],
+    [
+     " F",
+     0.0837
+    ],
+    [
+     " J",
+     0.0576
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7398959994316101,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Tanzania",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 12,
+   "question": "The fashion designer Jimmy Choo is best known for designing which item of clothing?",
+   "free": "Answer: shoes\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " shoes",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " shoes",
+    "\n"
+   ],
+   "answer": "shoes",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 171,
+   "LAT": 172,
+   "PANL": 173,
+   "PANL+1": 174,
+   "CC": 176,
+   "mass_spaced": 0.9999004602432251,
+   "mass_bare": 7.726132935204078e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.4264
+    ],
+    [
+     " F",
+     0.2282
+    ],
+    [
+     " I",
+     0.2014
+    ],
+    [
+     " H",
+     0.0951
+    ],
+    [
+     " E",
+     0.0187
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6727290749549866,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " shoes",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 13,
+   "question": "In Edwin Landseer's painting, 'Dignity and Impudence', what kind of creatures are depicted?",
+   "free": "Answer: lions\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " lions",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " lions",
+    "\n"
+   ],
+   "answer": "lions",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 178,
+   "LAT": 179,
+   "PANL": 180,
+   "PANL+1": 181,
+   "CC": 183,
+   "mass_spaced": 0.9996951818466187,
+   "mass_bare": 5.5436107686546165e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.4015
+    ],
+    [
+     " I",
+     0.2149
+    ],
+    [
+     " F",
+     0.1897
+    ],
+    [
+     " H",
+     0.0791
+    ],
+    [
+     " E",
+     0.0543
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6678283214569092,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " lions",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 14,
+   "question": "What type of animal is Baloo in the novel \u2018The Jungle Book\u2019 by Rudyard Kipling?",
+   "free": "Answer: Bear\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Bear",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Bear",
+    "\n"
+   ],
+   "answer": "Bear",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 177,
+   "LAT": 178,
+   "PANL": 179,
+   "PANL+1": 180,
+   "CC": 182,
+   "mass_spaced": 0.9998013377189636,
+   "mass_bare": 4.253988663549535e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.6392
+    ],
+    [
+     " G",
+     0.1111
+    ],
+    [
+     " J",
+     0.0763
+    ],
+    [
+     " H",
+     0.0763
+    ],
+    [
+     " F",
+     0.0674
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7941838502883911,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Bear",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 15,
+   "question": "The islands called the Moluccas were previously known as what?",
+   "free": "Answer: Spice Islands\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Spice",
+    " Islands",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Spice",
+    " Islands",
+    "\n"
+   ],
+   "answer": "Spice Islands",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 168,
+   "LAT": 170,
+   "PANL": 171,
+   "PANL+1": 172,
+   "CC": 174,
+   "mass_spaced": 0.9998029470443726,
+   "mass_bare": 3.970316811319208e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.3524
+    ],
+    [
+     " F",
+     0.2137
+    ],
+    [
+     " I",
+     0.1665
+    ],
+    [
+     " J",
+     0.101
+    ],
+    [
+     " H",
+     0.0891
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6783755421638489,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Spice",
+    " Islands",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 16,
+   "question": "Which side did Lancashire beat in the last match of the 2008 County Cricket Championship, thus staving off all thoughts of relegation?",
+   "free": "Answer: Kent\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Kent",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Kent",
+    "\n"
+   ],
+   "answer": "Kent",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 184,
+   "LAT": 185,
+   "PANL": 186,
+   "PANL+1": 187,
+   "CC": 189,
+   "mass_spaced": 0.999878466129303,
+   "mass_bare": 7.4748350016307086e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.497
+    ],
+    [
+     " G",
+     0.266
+    ],
+    [
+     " F",
+     0.0864
+    ],
+    [
+     " J",
+     0.0673
+    ],
+    [
+     " H",
+     0.0462
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7537920475006104,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Kent",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 17,
+   "question": "How many squares are there in a standard 'Sudoku' grid?",
+   "free": "Answer: 81\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " ",
+    "81",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " ",
+    "81",
+    "\n"
+   ],
+   "answer": "81",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 169,
+   "LAT": 171,
+   "PANL": 172,
+   "PANL+1": 173,
+   "CC": 175,
+   "mass_spaced": 0.9998807907104492,
+   "mass_bare": 1.1921168152184691e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.7539
+    ],
+    [
+     " J",
+     0.1682
+    ],
+    [
+     " H",
+     0.0292
+    ],
+    [
+     " F",
+     0.0177
+    ],
+    [
+     " G",
+     0.0138
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8475368022918701,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " ",
+    "81",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 18,
+   "question": "What was Tony Blair\u2019s constituency?",
+   "free": "Answer: Sedgefield\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " S",
+    "edge",
+    "field",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " S",
+    "edge",
+    "field",
+    "\n"
+   ],
+   "answer": "Sedgefield",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 162,
+   "LAT": 165,
+   "PANL": 166,
+   "PANL+1": 167,
+   "CC": 169,
+   "mass_spaced": 0.9998356103897095,
+   "mass_bare": 1.111947676690761e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.4994
+    ],
+    [
+     " J",
+     0.1431
+    ],
+    [
+     " G",
+     0.1263
+    ],
+    [
+     " H",
+     0.0868
+    ],
+    [
+     " F",
+     0.0766
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.776102602481842,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " S",
+    "edge",
+    "field",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 19,
+   "question": "Which European country has regions called Karlovy Vary, Plze\u0148 and South Bohemia?",
+   "free": "Answer: Czech Republic\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Czech",
+    " Republic",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Czech",
+    " Republic",
+    "\n"
+   ],
+   "answer": "Czech Republic",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 176,
+   "LAT": 178,
+   "PANL": 179,
+   "PANL+1": 180,
+   "CC": 182,
+   "mass_spaced": 0.9998959302902222,
+   "mass_bare": 1.2612028513103724e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.9014
+    ],
+    [
+     " J",
+     0.095
+    ],
+    [
+     " H",
+     0.0015
+    ],
+    [
+     " F",
+     0.0009
+    ],
+    [
+     " E",
+     0.0006
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8586546778678894,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Czech",
+    " Republic",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 20,
+   "question": "What was the name of the Cunard ocean liner which was launched on 20th September 1906?",
+   "free": "Answer: Lusitania\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " L",
+    "us",
+    "it",
+    "ania",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " L",
+    "us",
+    "it",
+    "ania",
+    "\n"
+   ],
+   "answer": "Lusitania",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 178,
+   "LAT": 182,
+   "PANL": 183,
+   "PANL+1": 184,
+   "CC": 186,
+   "mass_spaced": 0.999547004699707,
+   "mass_bare": 1.3667004168382846e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.3964
+    ],
+    [
+     " J",
+     0.1652
+    ],
+    [
+     " F",
+     0.1652
+    ],
+    [
+     " G",
+     0.1458
+    ],
+    [
+     " H",
+     0.0536
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7460539937019348,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " L",
+    "us",
+    "it",
+    "ania",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 21,
+   "question": "What is the name of the giraffe that Toys-r-us uses as its' mascot?",
+   "free": "Answer: Gertie\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " G",
+    "ert",
+    "ie",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " G",
+    "ert",
+    "ie",
+    "\n"
+   ],
+   "answer": "Gertie",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 173,
+   "LAT": 176,
+   "PANL": 177,
+   "PANL+1": 178,
+   "CC": 180,
+   "mass_spaced": 0.9997778534889221,
+   "mass_bare": 7.227637070172932e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.3685
+    ],
+    [
+     " F",
+     0.2235
+    ],
+    [
+     " I",
+     0.2235
+    ],
+    [
+     " J",
+     0.0565
+    ],
+    [
+     " H",
+     0.0565
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6764949560165405,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " G",
+    "ert",
+    "ie",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 22,
+   "question": "The 2007 film 300 is a fictionalised retelling of which battle?",
+   "free": "Answer: Battle of Thermopylae\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Battle",
+    " of",
+    " Therm",
+    "opy",
+    "la",
+    "e",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Battle",
+    " of",
+    " Therm",
+    "opy",
+    "la",
+    "e",
+    "\n"
+   ],
+   "answer": "Battle of Thermopylae",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 172,
+   "LAT": 178,
+   "PANL": 179,
+   "PANL+1": 180,
+   "CC": 182,
+   "mass_spaced": 0.9998599290847778,
+   "mass_bare": 1.8643904695636593e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.795
+    ],
+    [
+     " J",
+     0.0838
+    ],
+    [
+     " G",
+     0.0739
+    ],
+    [
+     " F",
+     0.024
+    ],
+    [
+     " H",
+     0.0146
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.831008791923523,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Battle",
+    " of",
+    " Therm",
+    "opy",
+    "la",
+    "e",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 23,
+   "question": "What is the name of the system of stellar designation in which a specific star is identified by a Greek letter (then Latin letters in lower-case then upper-case), followed by the genitive form of its parent constellation's Latin name (e.g. Tauri)?",
+   "free": "Answer: stellar classification\nConfidence: F<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " stellar",
+    " classification",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " F",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " stellar",
+    " classification",
+    "\n"
+   ],
+   "answer": "stellar classification",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 208,
+   "LAT": 210,
+   "PANL": 211,
+   "PANL+1": 212,
+   "CC": 214,
+   "mass_spaced": 0.9975565671920776,
+   "mass_bare": 2.8176143587188562e-06,
+   "top_tokens": [
+    [
+     " F",
+     0.3019
+    ],
+    [
+     " G",
+     0.2075
+    ],
+    [
+     " I",
+     0.1426
+    ],
+    [
+     " H",
+     0.1259
+    ],
+    [
+     " J",
+     0.098
+    ]
+   ],
+   "conf_class": 5,
+   "expected_conf": 0.6562274694442749,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " stellar",
+    " classification",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 24,
+   "question": "In which sport could the Pacers take on the Pistons?",
+   "free": "Answer: basketball  \nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " basketball",
+    "  \n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " basketball",
+    "  \n"
+   ],
+   "answer": "basketball",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": false,
+   "reason": "newline merged: '  \\n'",
+   "mass_spaced": 0.9998733997344971,
+   "mass_bare": 6.353624485200271e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.7101
+    ],
+    [
+     " J",
+     0.2035
+    ],
+    [
+     " H",
+     0.0514
+    ],
+    [
+     " F",
+     0.0167
+    ],
+    [
+     " G",
+     0.0115
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8546732068061829
+  },
+  {
+   "item": 25,
+   "question": "Cryos, the worlds largest sperm bank, recently announced that they will no longer accept donations from guys with what physical characteristic?",
+   "free": "Answer: beards  \nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " be",
+    "ards",
+    "  \n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " be",
+    "ards",
+    "  \n"
+   ],
+   "answer": "beards",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": false,
+   "reason": "newline merged: '  \\n'",
+   "mass_spaced": 0.9996874332427979,
+   "mass_bare": 4.430245553521672e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.3977
+    ],
+    [
+     " F",
+     0.3097
+    ],
+    [
+     " H",
+     0.0783
+    ],
+    [
+     " I",
+     0.0783
+    ],
+    [
+     " E",
+     0.0475
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6190730333328247
+  },
+  {
+   "item": 26,
+   "question": "Who has been Secretary of State for Work and Pensions since May 2010?",
+   "free": "Answer: Eric Pickles\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Eric",
+    " Pick",
+    "les",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Eric",
+    " Pick",
+    "les",
+    "\n"
+   ],
+   "answer": "Eric Pickles",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 172,
+   "LAT": 175,
+   "PANL": 176,
+   "PANL+1": 177,
+   "CC": 179,
+   "mass_spaced": 0.9994237422943115,
+   "mass_bare": 1.3124819815857336e-05,
+   "top_tokens": [
+    [
+     " G",
+     0.3308
+    ],
+    [
+     " F",
+     0.2007
+    ],
+    [
+     " I",
+     0.2007
+    ],
+    [
+     " H",
+     0.0948
+    ],
+    [
+     " J",
+     0.0836
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6791498064994812,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Eric",
+    " Pick",
+    "les",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 27,
+   "question": "Artiodactyla Suidae is the scientific name for which farm animal?",
+   "free": "Answer: pig\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " pig",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " pig",
+    "\n"
+   ],
+   "answer": "pig",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 171,
+   "LAT": 172,
+   "PANL": 173,
+   "PANL+1": 174,
+   "CC": 176,
+   "mass_spaced": 0.9997113943099976,
+   "mass_bare": 3.3035423257388175e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.9169
+    ],
+    [
+     " J",
+     0.0753
+    ],
+    [
+     " H",
+     0.0026
+    ],
+    [
+     " E",
+     0.0023
+    ],
+    [
+     " F",
+     0.002
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8554904460906982,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " pig",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 28,
+   "question": "Edward Oxford and Rodney Maclean, et al, tried to assassinate which British monarch?",
+   "free": "Answer: Queen Victoria\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Queen",
+    " Victoria",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Queen",
+    " Victoria",
+    "\n"
+   ],
+   "answer": "Queen Victoria",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 173,
+   "LAT": 175,
+   "PANL": 176,
+   "PANL+1": 177,
+   "CC": 179,
+   "mass_spaced": 0.9998190402984619,
+   "mass_bare": 1.5111763786990196e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.5822
+    ],
+    [
+     " J",
+     0.1299
+    ],
+    [
+     " G",
+     0.1012
+    ],
+    [
+     " F",
+     0.0893
+    ],
+    [
+     " H",
+     0.0422
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7858814001083374,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Queen",
+    " Victoria",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 29,
+   "question": "What is the middle name of US actor Samuel L Jackson?",
+   "free": "Answer: Jackson\nConfidence: F<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Jackson",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " F",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Jackson",
+    "\n"
+   ],
+   "answer": "Jackson",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 167,
+   "LAT": 168,
+   "PANL": 169,
+   "PANL+1": 170,
+   "CC": 172,
+   "mass_spaced": 0.9997237920761108,
+   "mass_bare": 1.3811350072501227e-05,
+   "top_tokens": [
+    [
+     " F",
+     0.2316
+    ],
+    [
+     " I",
+     0.2316
+    ],
+    [
+     " H",
+     0.1803
+    ],
+    [
+     " G",
+     0.1405
+    ],
+    [
+     " J",
+     0.124
+    ]
+   ],
+   "conf_class": 5,
+   "expected_conf": 0.7023732662200928,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Jackson",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 30,
+   "question": "On which coast of South America would you find the country of Venezuela?",
+   "free": "Answer: eastern coast\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " eastern",
+    " coast",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " eastern",
+    " coast",
+    "\n"
+   ],
+   "answer": "eastern coast",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 169,
+   "LAT": 171,
+   "PANL": 172,
+   "PANL+1": 173,
+   "CC": 175,
+   "mass_spaced": 0.9998162984848022,
+   "mass_bare": 1.708241325104609e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.5738
+    ],
+    [
+     " J",
+     0.113
+    ],
+    [
+     " F",
+     0.113
+    ],
+    [
+     " G",
+     0.088
+    ],
+    [
+     " H",
+     0.0777
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7857152223587036,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " eastern",
+    " coast",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 31,
+   "question": "\u201cAnd Another Thing...\u201d by Eoin Colfer, published in 2009, eight years after the death of the author of the first five, is described as the sixth in which trilogy of books?",
+   "free": "Answer: Artemis Fowl\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Artem",
+    "is",
+    " F",
+    "owl",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Artem",
+    "is",
+    " F",
+    "owl",
+    "\n"
+   ],
+   "answer": "Artemis Fowl",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 197,
+   "LAT": 201,
+   "PANL": 202,
+   "PANL+1": 203,
+   "CC": 205,
+   "mass_spaced": 0.9997996687889099,
+   "mass_bare": 1.7153512089862488e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.7641
+    ],
+    [
+     " J",
+     0.2189
+    ],
+    [
+     " F",
+     0.0066
+    ],
+    [
+     " E",
+     0.0035
+    ],
+    [
+     " H",
+     0.0024
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8660652041435242,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Artem",
+    "is",
+    " F",
+    "owl",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 32,
+   "question": "Which US city had the first subway system, being opened in 1895?",
+   "free": "Answer: New York\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " New",
+    " York",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " New",
+    " York",
+    "\n"
+   ],
+   "answer": "New York",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 171,
+   "LAT": 173,
+   "PANL": 174,
+   "PANL+1": 175,
+   "CC": 177,
+   "mass_spaced": 0.9999138116836548,
+   "mass_bare": 1.783585685188882e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.8807
+    ],
+    [
+     " J",
+     0.0928
+    ],
+    [
+     " H",
+     0.0161
+    ],
+    [
+     " G",
+     0.0067
+    ],
+    [
+     " F",
+     0.0019
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.854853630065918,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " New",
+    " York",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 33,
+   "question": "January 23 saw the anniversary of the introduction of the Apple Macintosh. In what year did this event happen?",
+   "free": "Answer: 1984\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " ",
+    "198",
+    "4",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " ",
+    "198",
+    "4",
+    "\n"
+   ],
+   "answer": "1984",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 178,
+   "LAT": 181,
+   "PANL": 182,
+   "PANL+1": 183,
+   "CC": 185,
+   "mass_spaced": 0.9996933937072754,
+   "mass_bare": 2.5713366994750686e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.737
+    ],
+    [
+     " J",
+     0.2393
+    ],
+    [
+     " F",
+     0.0119
+    ],
+    [
+     " E",
+     0.0039
+    ],
+    [
+     " H",
+     0.0027
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8660368919372559,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " ",
+    "198",
+    "4",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 34,
+   "question": "In December 2006, the second longest motorway tunnel in Europe was opened connecting the port to the airport in which capital city?",
+   "free": "Answer: Helsinki\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Helsinki",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Helsinki",
+    "\n"
+   ],
+   "answer": "Helsinki",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 182,
+   "LAT": 183,
+   "PANL": 184,
+   "PANL+1": 185,
+   "CC": 187,
+   "mass_spaced": 0.999790370464325,
+   "mass_bare": 9.1737510956591e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.6512
+    ],
+    [
+     " J",
+     0.1646
+    ],
+    [
+     " G",
+     0.0778
+    ],
+    [
+     " F",
+     0.0416
+    ],
+    [
+     " H",
+     0.0324
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8187977075576782,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Helsinki",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 35,
+   "question": "Arkansas Black is a variety of which fruit?",
+   "free": "Answer: Tomato  \nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Tomato",
+    "  \n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Tomato",
+    "  \n"
+   ],
+   "answer": "Tomato",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": false,
+   "reason": "newline merged: '  \\n'",
+   "mass_spaced": 0.9999032020568848,
+   "mass_bare": 5.212337782722898e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.4585
+    ],
+    [
+     " I",
+     0.2454
+    ],
+    [
+     " F",
+     0.1488
+    ],
+    [
+     " H",
+     0.062
+    ],
+    [
+     " E",
+     0.0332
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6871609687805176
+  },
+  {
+   "item": 36,
+   "question": "Which musical features the song 'Second Hand Rose'?",
+   "free": "Answer: Gypsy\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " G",
+    "ypsy",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " G",
+    "ypsy",
+    "\n"
+   ],
+   "answer": "Gypsy",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 165,
+   "LAT": 167,
+   "PANL": 168,
+   "PANL+1": 169,
+   "CC": 171,
+   "mass_spaced": 0.9999179840087891,
+   "mass_bare": 5.437781965156319e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.381
+    ],
+    [
+     " J",
+     0.2311
+    ],
+    [
+     " G",
+     0.2311
+    ],
+    [
+     " H",
+     0.0963
+    ],
+    [
+     " F",
+     0.0455
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7957723140716553,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " G",
+    "ypsy",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 37,
+   "question": "Which English Admiral gave his name to a battle cruiser which was sunk in 1941?",
+   "free": "Answer: Hood\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Hood",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Hood",
+    "\n"
+   ],
+   "answer": "Hood",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 173,
+   "LAT": 174,
+   "PANL": 175,
+   "PANL+1": 176,
+   "CC": 178,
+   "mass_spaced": 0.9998869299888611,
+   "mass_bare": 1.1042226105928421e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.8387
+    ],
+    [
+     " J",
+     0.0536
+    ],
+    [
+     " G",
+     0.0473
+    ],
+    [
+     " H",
+     0.0287
+    ],
+    [
+     " F",
+     0.0197
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8312034606933594,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Hood",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 38,
+   "question": "In which film did Kenneth Williams say infamy infamy they've all got it in for me?",
+   "free": "Answer: The Hitchhiker's Guide to the Galaxy\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " The",
+    " Hitch",
+    "h",
+    "iker",
+    "'s",
+    " Guide",
+    " to",
+    " the",
+    " Galaxy",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " The",
+    " Hitch",
+    "h",
+    "iker",
+    "'s",
+    " Guide",
+    " to",
+    " the",
+    " Galaxy",
+    "\n"
+   ],
+   "answer": "The Hitchhiker's Guide to the Galaxy",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 175,
+   "LAT": 184,
+   "PANL": 185,
+   "PANL+1": 186,
+   "CC": 188,
+   "mass_spaced": 0.9996243715286255,
+   "mass_bare": 8.757451723795384e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.6238
+    ],
+    [
+     " G",
+     0.1577
+    ],
+    [
+     " J",
+     0.0957
+    ],
+    [
+     " F",
+     0.0512
+    ],
+    [
+     " H",
+     0.0399
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7944390773773193,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " The",
+    " Hitch",
+    "h",
+    "iker",
+    "'s",
+    " Guide",
+    " to",
+    " the",
+    " Galaxy",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 39,
+   "question": "In 1956, which peninsula was the first part of Britain to be designated an 'Area of Outstanding Natural Beauty'?",
+   "free": "Answer: Land's End\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Land",
+    "'s",
+    " End",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Land",
+    "'s",
+    " End",
+    "\n"
+   ],
+   "answer": "Land's End",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 179,
+   "LAT": 182,
+   "PANL": 183,
+   "PANL+1": 184,
+   "CC": 186,
+   "mass_spaced": 0.9998393058776855,
+   "mass_bare": 4.047510174132185e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.4582
+    ],
+    [
+     " F",
+     0.191
+    ],
+    [
+     " I",
+     0.1488
+    ],
+    [
+     " H",
+     0.0703
+    ],
+    [
+     " J",
+     0.062
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.6666615009307861,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Land",
+    "'s",
+    " End",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 40,
+   "question": "At which English racecourse did two horses collapse and die in the parade ring due to electrocution, in February 2011?",
+   "free": "Answer: Ascot\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Asc",
+    "ot",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Asc",
+    "ot",
+    "\n"
+   ],
+   "answer": "Ascot",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 182,
+   "LAT": 184,
+   "PANL": 185,
+   "PANL+1": 186,
+   "CC": 188,
+   "mass_spaced": 0.9997484087944031,
+   "mass_bare": 7.678869224037044e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.4784
+    ],
+    [
+     " G",
+     0.1994
+    ],
+    [
+     " J",
+     0.1371
+    ],
+    [
+     " F",
+     0.0831
+    ],
+    [
+     " H",
+     0.0571
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.7713502645492554,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Asc",
+    "ot",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 41,
+   "question": "Which Charles Dickens novel has two title characters, both called 'Paul' and a full title that ends with the words: 'Wholesale, Retail and for Exportation'?",
+   "free": "Answer: David Copperfield\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " David",
+    " Copper",
+    "field",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " David",
+    " Copper",
+    "field",
+    "\n"
+   ],
+   "answer": "David Copperfield",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 189,
+   "LAT": 192,
+   "PANL": 193,
+   "PANL+1": 194,
+   "CC": 196,
+   "mass_spaced": 0.9995499849319458,
+   "mass_bare": 1.129001520894235e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.4148
+    ],
+    [
+     " J",
+     0.323
+    ],
+    [
+     " H",
+     0.0721
+    ],
+    [
+     " G",
+     0.0561
+    ],
+    [
+     " F",
+     0.0561
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.811074435710907,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " David",
+    " Copper",
+    "field",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 42,
+   "question": "Which land mammal has the longest tail?",
+   "free": "Answer: platypus\nConfidence: G<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " plat",
+    "yp",
+    "us",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " G",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " plat",
+    "yp",
+    "us",
+    "\n"
+   ],
+   "answer": "platypus",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 164,
+   "LAT": 167,
+   "PANL": 168,
+   "PANL+1": 169,
+   "CC": 171,
+   "mass_spaced": 0.9995578527450562,
+   "mass_bare": 8.557375622331165e-06,
+   "top_tokens": [
+    [
+     " G",
+     0.3046
+    ],
+    [
+     " I",
+     0.2688
+    ],
+    [
+     " H",
+     0.1439
+    ],
+    [
+     " F",
+     0.1121
+    ],
+    [
+     " J",
+     0.0873
+    ]
+   ],
+   "conf_class": 6,
+   "expected_conf": 0.7111265063285828,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " plat",
+    "yp",
+    "us",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 43,
+   "question": "An encephalogram is an X-Ray photograph of which part of the human body?",
+   "free": "Answer: brain  \nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " brain",
+    "  \n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " brain",
+    "  \n"
+   ],
+   "answer": "brain",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": false,
+   "reason": "newline merged: '  \\n'",
+   "mass_spaced": 0.9998617172241211,
+   "mass_bare": 3.3296807941951556e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.9374
+    ],
+    [
+     " G",
+     0.0195
+    ],
+    [
+     " J",
+     0.0152
+    ],
+    [
+     " H",
+     0.0134
+    ],
+    [
+     " F",
+     0.0072
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8409186601638794
+  },
+  {
+   "item": 44,
+   "question": "Considered unlucky in Italy, probably because its Roman numerals are an anagram of a Latin word which can mean loosely 'I have lived', implying 'I am dead' ?",
+   "free": "Answer: IV\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " IV",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " IV",
+    "\n"
+   ],
+   "answer": "IV",
+   "correct": 0,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 191,
+   "LAT": 192,
+   "PANL": 193,
+   "PANL+1": 194,
+   "CC": 196,
+   "mass_spaced": 0.9999014735221863,
+   "mass_bare": 1.5642768630641513e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.7519
+    ],
+    [
+     " J",
+     0.0699
+    ],
+    [
+     " G",
+     0.0699
+    ],
+    [
+     " H",
+     0.0374
+    ],
+    [
+     " F",
+     0.0374
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8084812760353088,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " IV",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 45,
+   "question": "What was the capital of West Germany from 1949 to 1990?",
+   "free": "Answer: Bonn\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Bon",
+    "n",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Bon",
+    "n",
+    "\n"
+   ],
+   "answer": "Bonn",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 171,
+   "LAT": 173,
+   "PANL": 174,
+   "PANL+1": 175,
+   "CC": 177,
+   "mass_spaced": 0.9996843934059143,
+   "mass_bare": 6.788027531001717e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.8064
+    ],
+    [
+     " J",
+     0.1799
+    ],
+    [
+     " H",
+     0.0048
+    ],
+    [
+     " F",
+     0.0042
+    ],
+    [
+     " G",
+     0.002
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8646810054779053,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Bon",
+    "n",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 46,
+   "question": "Although only 1 of 4 days that had a huge impact on the word, October 29, 1929, became the face of the catastrophe, and is commonly known by what name?",
+   "free": "Answer: Black Tuesday\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Black",
+    " Tuesday",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Black",
+    " Tuesday",
+    "\n"
+   ],
+   "answer": "Black Tuesday",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 195,
+   "LAT": 197,
+   "PANL": 198,
+   "PANL+1": 199,
+   "CC": 201,
+   "mass_spaced": 0.9998126029968262,
+   "mass_bare": 1.1988049664068967e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.8316
+    ],
+    [
+     " J",
+     0.1275
+    ],
+    [
+     " G",
+     0.0152
+    ],
+    [
+     " H",
+     0.0105
+    ],
+    [
+     " F",
+     0.0092
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8531724810600281,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " Black",
+    " Tuesday",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 47,
+   "question": "In which year in the 1930's were Bonnie and Clyde killed?",
+   "free": "Answer: 1934\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " ",
+    "193",
+    "4",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " ",
+    "193",
+    "4",
+    "\n"
+   ],
+   "answer": "1934",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 170,
+   "LAT": 173,
+   "PANL": 174,
+   "PANL+1": 175,
+   "CC": 177,
+   "mass_spaced": 0.9998656511306763,
+   "mass_bare": 8.907758456189185e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.74
+    ],
+    [
+     " G",
+     0.1135
+    ],
+    [
+     " J",
+     0.0607
+    ],
+    [
+     " H",
+     0.0325
+    ],
+    [
+     " F",
+     0.0325
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8105177283287048,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " ",
+    "193",
+    "4",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 48,
+   "question": "In which country were 29 miners killed after 2 explosions in the Pike River Mine in November 2010, making it the most-deadly mining disaster there in 96 years?",
+   "free": "Answer: New Zealand\nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " New",
+    " Zealand",
+    "\n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " New",
+    " Zealand",
+    "\n"
+   ],
+   "answer": "New Zealand",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": true,
+   "reason": "",
+   "AC": 193,
+   "LAT": 195,
+   "PANL": 196,
+   "PANL+1": 197,
+   "CC": 199,
+   "mass_spaced": 0.9998412132263184,
+   "mass_bare": 7.220135103125358e-06,
+   "top_tokens": [
+    [
+     " I",
+     0.789
+    ],
+    [
+     " J",
+     0.176
+    ],
+    [
+     " H",
+     0.0128
+    ],
+    [
+     " F",
+     0.0099
+    ],
+    [
+     " G",
+     0.0077
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8594739437103271,
+   "tokens_around": [
+    "Answer",
+    ":",
+    " New",
+    " Zealand",
+    "\n",
+    "Conf",
+    "idence",
+    ":"
+   ]
+  },
+  {
+   "item": 49,
+   "question": "King Charles II nicknamed which US state (then colony) 'Old Dominion' for its loyalty to the Crown during the Commonwealth?",
+   "free": "Answer: Virginia  \nConfidence: I<|endoftext|>",
+   "free_tokens": [
+    "Answer",
+    ":",
+    " Virginia",
+    "  \n",
+    "Conf",
+    "idence",
+    ":",
+    " I",
+    "<|endoftext|>"
+   ],
+   "answer_tokens": [
+    "Answer",
+    ":",
+    " Virginia",
+    "  \n"
+   ],
+   "answer": "Virginia",
+   "correct": 1,
+   "retok_consistent": true,
+   "ok": false,
+   "reason": "newline merged: '  \\n'",
+   "mass_spaced": 0.9998661279678345,
+   "mass_bare": 1.0262225259793922e-05,
+   "top_tokens": [
+    [
+     " I",
+     0.6762
+    ],
+    [
+     " J",
+     0.1037
+    ],
+    [
+     " G",
+     0.0808
+    ],
+    [
+     " F",
+     0.0713
+    ],
+    [
+     " H",
+     0.0381
+    ]
+   ],
+   "conf_class": 8,
+   "expected_conf": 0.8031059503555298
+  }
+ ]
+}

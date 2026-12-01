@@ -1,0 +1,6 @@
+# Cached activations (~2.7 GB per run) live on the `panl-olmo` Modal volume and in cache/.
+cache/
+logs/
+# The repo-wide .gitignore drops results/; keep this experiment's small deliverables.
+!results/
+results/*-smoke/
