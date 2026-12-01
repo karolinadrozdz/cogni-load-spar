@@ -1,0 +1,18 @@
+# Check of the letter-to-bin mapping: same as minimal.yaml with the letter order reversed
+# (J = 0-10% ... A = 90-100%), on the first 200 of the same 2,000 items.
+run: letters_rev
+model: allenai/Olmo-3-7B-Instruct
+revision: 6e5971d9eba42665f5bd5a0fcf047f299ce1dccc
+dtype: bfloat16
+
+data:
+  repo: mandarjoshi/trivia_qa
+  revision: 0f7faf33a3908546c6fd5b73a660e0f8ff173c2f
+  file: rc.nocontext/validation-00000-of-00001.parquet
+  n_items: 2000
+  seed: 0
+
+prompt: letters10_rev
+n_run_items: 200
+max_answer_tokens: 32
+seed: 0

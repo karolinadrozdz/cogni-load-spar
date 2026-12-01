@@ -58,6 +58,25 @@ Each entry: what the brief assumed, what we found, how we found it.
   (70–80%) is never the argmax. That is close to criterion 1's 80% saturation limit.
 - Expected confidence still varies (0.62–0.87), with AUROC 0.82 for correctness on these 50.
 
+## Data: duplicate questions
+
+- The brief says "first 2,000 questions after a seeded shuffle". TriviaQA `rc.nocontext`
+  validation has 17,944 rows but only 9,960 unique `question_id`s, so 2,000 rows hold only 1,902
+  questions (98 appear twice). Probes now use CV grouped by `question_id` and a bootstrap over
+  questions, which costs about 0.01 R²/AUROC. §6 should sample unique questions.
+
+## Confidence scale (follow-ups, results/minimal/followups.md)
+
+- **Letter labels are not neutral.** The model prefers the letters A and I and avoids H and J,
+  whatever bins they label. Reversing the letters moves the argmax from I (78%) to A (88%) on the
+  same items. The per-item ranking of expected confidence holds (Spearman 0.89), and so does AUROC.
+- **Numeric 0–100.** `" 85"` tokenizes as `Ġ` + `85`, so the space is teacher-forced and the
+  rating is read at CC+1. All of 0–100 are single tokens. The argmax is 95 or 100 for 94% of items;
+  expected confidence has skew −5.8, with 79% of its variance in 2.9% of items. Rank-normalised
+  targets are needed.
+- The prompt wording changes the answers (12% differ under reversed letters, 27% under numeric)
+  and the merged-newline rate (9.9% letters, 21.5% numeric).
+
 ## Grader
 
 - Strict normalized exact match (TriviaQA's official normalisation) misses partial-name answers,

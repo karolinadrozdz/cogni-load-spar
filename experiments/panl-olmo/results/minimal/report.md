@@ -1,5 +1,14 @@
 # Minimal experiment: does the PANL confidence cache exist in Olmo-3-7B-Instruct?
 
+> **Update (follow-ups, [followups.md](followups.md)).** TriviaQA rc.nocontext repeats questions:
+> 1,976 clean items hold 1,879 unique questions. `metrics.json` and the decoding figures have been
+> regenerated with CV grouped by question and a bootstrap over questions. The probe numbers below
+> are the original item-level ones and are about 0.01 high. With grouping: PANL R² 0.747 vs AC
+> 0.384; PANL AUROC 0.877; unique R² 0.494 [0.462, 0.531]. All four criteria still pass. The
+> follow-ups also cover the per-class table, the reversed letter order (the class histogram is a
+> letter artifact; the ranking holds), the pre-answer control, the activation swap and the
+> numeric scale.
+
 **Verdict: GO. All four criteria pass.** The caveats are below: the steering effect is small in
 absolute terms, confidence classes are close to saturated, and the log-probs predict correctness
 better than verbal confidence does.

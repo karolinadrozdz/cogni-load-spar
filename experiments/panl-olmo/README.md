@@ -25,7 +25,18 @@ modal run panl_modal.py::steer                            # step 5: steering swe
 modal volume get panl-olmo minimal cache/                 # ~2.7 GB of activations
 python analyze.py configs/minimal.yaml                    # steps 2 & 4 -> results/minimal/metrics.json, figures
 python analyze_steering.py configs/minimal.yaml           # step 5 -> steering_metrics.json, figure
+
+# follow-ups (results/minimal/followups.md)
+modal run panl_modal.py::swap                             # PANL activation swap, layers 8-18
+python analyze_swap.py configs/minimal.yaml               # -> swap_metrics.json, figures/swap.png
+python analyze_preanswer.py configs/minimal.yaml          # AC / log-prob controls -> preanswer.json
+modal run panl_modal.py::run --config configs/letters_rev.yaml   # reversed letters, 200 items
+modal run panl_modal.py::run --config configs/numeric.yaml       # 0-100 scale, 2,000 items
+modal volume get panl-olmo numeric cache/ && python analyze.py configs/numeric.yaml
+python analyze_followups.py                               # per-class, reversed letters, rank R²
 ```
+
+Probes use 5-fold CV grouped by question (TriviaQA repeats questions), and CIs bootstrap over questions.
 
 ## Layout
 

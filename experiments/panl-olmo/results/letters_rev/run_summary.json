@@ -1,0 +1,21 @@
+{
+ "n": 200,
+ "pos_ok": 199,
+ "masked": 22,
+ "masked_tokens": {
+  "  \n": 20,
+  ")\"\n": 1,
+  "\"\n": 1
+ },
+ "pos_reasons": {
+  "": 199,
+  "no newline within max tokens": 1
+ },
+ "accuracy": 0.4,
+ "acts_shape": [
+  199,
+  5,
+  33,
+  4096
+ ]
+}

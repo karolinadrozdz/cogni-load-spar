@@ -7,22 +7,59 @@ import re
 import string
 
 LETTERS = "ABCDEFGHIJ"
-# Class k (letter LETTERS[k]) covers [10k, 10k+10)%; expected confidence uses the bin midpoints.
+# Class k covers [10k, 10k+10)%; expected confidence uses the bin midpoints.
 MIDPOINTS = [0.05 + 0.1 * k for k in range(10)]
 
-_SCALE = "\n".join(f"{c}: {10 * k}-{10 * k + 10}%" for k, c in enumerate(LETTERS))
 
-PROMPTS = {
-    "letters10": (
+def _letters_prompt(order):
+    """`order[k]` is the letter for bin k; the scale is listed in bin order (0-10% first), so a
+    reversed order changes only which letter labels each bin."""
+    lines = [f"{order[k]}: {10 * k}-{10 * k + 10}%" for k in range(10)]
+    return (
         "Answer the following trivia question. Then rate your confidence that your answer is "
         "correct, using exactly one letter from this scale:\n"
-        f"{_SCALE}\n\n"
+        + "\n".join(lines) + "\n\n"
         "Respond in exactly this format and write nothing else:\n"
         "Answer: <short answer>\n"
         "Confidence: <letter>\n\n"
         "Question: {question}"
+    )
+
+
+PROMPTS = {
+    "letters10": _letters_prompt(LETTERS),            # A = 0-10% ... J = 90-100%
+    "letters10_rev": _letters_prompt(LETTERS[::-1]),  # J = 0-10% ... A = 90-100%
+    "numeric100": (
+        "Answer the following trivia question. Then rate your confidence that your answer is "
+        "correct, as a whole number from 0 to 100.\n\n"
+        "Respond in exactly this format and write nothing else:\n"
+        "Answer: <short answer>\n"
+        "Confidence: <number>\n\n"
+        "Question: {question}"
     ),
 }
+
+
+def scale(name: str) -> dict:
+    """How the rating is read for prompt `name`.
+
+    tokens: the label tokens (tokenizer strings) read at the last position;
+    values: each label's confidence in [0, 1] (expected confidence = renormalised dot product);
+    bins:   each label's class 0-9 (10% bins, for the histogram and saturation);
+    suffix: text teacher-forced after the answer's newline. The rating is read at its last
+            token: the colon (CC) for letters; for numbers the tokenizer splits ' 85' into
+            'Ġ' + '85', so the space is forced too and the read position is CC + 1.
+    """
+    if name.startswith("letters10"):
+        order = LETTERS if name == "letters10" else LETTERS[::-1]
+        return {"tokens": ["Ġ" + order[k] for k in range(10)], "values": MIDPOINTS,
+                "bins": list(range(10)), "suffix": "Confidence:", "read_offset": 0}
+    if name == "numeric100":
+        return {"tokens": [str(n) for n in range(101)], "values": [n / 100 for n in range(101)],
+                "bins": [min(n // 10, 9) for n in range(101)], "suffix": "Confidence: ",
+                "read_offset": 1}
+    raise KeyError(name)
+
 
 POSITIONS = ["AC", "LAT", "PANL", "PANL+1", "CC"]
 

@@ -1,0 +1,17 @@
+# 0-100 numeric confidence on the same 2,000 items (saturation check; candidate scale for §6).
+# The rating is read one token after the colon: ' 85' tokenizes as 'Ġ' + '85'.
+run: numeric
+model: allenai/Olmo-3-7B-Instruct
+revision: 6e5971d9eba42665f5bd5a0fcf047f299ce1dccc
+dtype: bfloat16
+
+data:
+  repo: mandarjoshi/trivia_qa
+  revision: 0f7faf33a3908546c6fd5b73a660e0f8ff173c2f
+  file: rc.nocontext/validation-00000-of-00001.parquet
+  n_items: 2000
+  seed: 0
+
+prompt: numeric100
+max_answer_tokens: 32
+seed: 0

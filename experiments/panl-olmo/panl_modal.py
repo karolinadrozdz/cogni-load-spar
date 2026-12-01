@@ -230,8 +230,7 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
     import numpy as np
     import pandas as pd
     import torch
-    from panl.common import (LETTERS, MIDPOINTS, POSITIONS, answer_text, find_positions, grade,
-                             make_prompt)
+    from panl.common import (POSITIONS, answer_text, find_positions, grade, make_prompt, scale)
 
     torch.manual_seed(cfg["seed"])
     tok, model = _load(cfg)
@@ -240,10 +239,14 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
     assert dec[nl] == "\n"
     banned = {i for i, s in enumerate(dec) if "\n" in s and i != nl}
     eos_ids = {tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")}
-    spaced = torch.tensor([tok.convert_tokens_to_ids("Ġ" + c) for c in LETTERS])
-    conf_ids = tok.encode("Confidence:", add_special_tokens=False)
-    assert len(conf_ids) == 3, conf_ids  # find_positions puts CC at PANL + 3
-    mids = torch.tensor(MIDPOINTS)
+    sc = scale(cfg["prompt"])
+    labels = torch.tensor(tok.convert_tokens_to_ids(sc["tokens"]))
+    assert tok.unk_token_id not in labels.tolist(), "a label is not a single token"
+    conf_ids = tok.encode(sc["suffix"], add_special_tokens=False)
+    # find_positions puts CC (the colon) at PANL + 3; the rating is read at CC + read_offset
+    assert len(conf_ids) == 3 + sc["read_offset"], [dec[i] for i in conf_ids]
+    mids = torch.tensor(sc["values"])
+    bins = sc["bins"]
 
     texts = [_render(tok, make_prompt(cfg["prompt"], it["question"])) for it in items]
     gens = _masked_generate(tok, model, texts, cfg["max_answer_tokens"], banned,
@@ -282,12 +285,14 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
         acts[b:b + len(ks)] = torch.stack([s.float() for s in rec.store], 2).half().numpy()
         for j, k in enumerate(ks):
             r = rows[k]
-            pr = lg[j, r["pos_CC"]].float().softmax(-1).cpu()
-            ps = pr[spaced]
+            pr = lg[j, r["pos_CC"] + sc["read_offset"]].float().softmax(-1).cpu()
+            ps = pr[labels]
             r["mass_labels"] = float(ps.sum())
             r["probs"] = (ps / ps.sum()).tolist()
-            r["conf_class"] = int(ps.argmax())
+            r["argmax_label"] = int(ps.argmax())
+            r["conf_class"] = bins[int(ps.argmax())]  # 10% bin of the argmax label
             r["expected_conf"] = float((ps / ps.sum() * mids).sum())
+            r["top_token"] = dec[int(pr.argmax())]
             # unmasked log-probs of the answer-content tokens (between 'Answer:' and the newline)
             c = torch.arange(r["pos_AC"] + 1, r["pos_PANL"])
             lp = lg[j, c - 1].float().log_softmax(-1).cpu()[torch.arange(len(c)),
@@ -311,6 +316,163 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
             "accuracy": float(df.correct.mean()), "acts_shape": list(acts.shape)}
 
 
+def _rebuild(tok, cfg, d, items, item_ids):
+    """The cached teacher-forced sequences (prompt + generated answer ids + rating suffix) and
+    their positions, for `item_ids` of a run whose behaviour table is `d` (indexed by item).
+    Runs before answer_ids was stored only have per-token strings: map those back and refuse
+    any string that more than one id decodes to."""
+    from panl.common import POSITIONS, make_prompt, scale
+
+    sc = scale(cfg["prompt"])
+    conf_ids = tok.encode(sc["suffix"], add_special_tokens=False)
+    by_item = {it["item"]: it for it in items}
+    if "answer_ids" not in d.columns:
+        by_str = {}
+        for i in range(len(tok)):
+            by_str.setdefault(tok.decode([i]), []).append(i)
+    seqs, P = [], []
+    for it in item_ids:
+        r = d.loc[it]
+        p_ids = tok.encode(_render(tok, make_prompt(cfg["prompt"], by_item[it]["question"])),
+                           add_special_tokens=False)
+        if "answer_ids" in d.columns:
+            a_ids = [int(x) for x in r["answer_ids"]]
+        else:
+            assert all(len(by_str[s]) == 1 for s in r["answer_tokens"]), (it, r["answer_tokens"])
+            a_ids = [by_str[s][0] for s in r["answer_tokens"]]
+        seqs.append(p_ids + a_ids + conf_ids)
+        P.append({p: int(r[f"pos_{p}"]) for p in POSITIONS})
+        assert len(seqs[-1]) - 1 == P[-1]["CC"] + sc["read_offset"], (it, len(seqs[-1]), P[-1])
+    return seqs, P
+
+
+def _reader(tok, model, cfg):
+    """read(seqs, before, batch) -> expected confidence at each sequence's last token.
+    `before(b, n)` runs before each batch (offset b, size n) so hooks can set per-row state."""
+    import torch
+    from panl.common import scale
+
+    sc = scale(cfg["prompt"])
+    labels = torch.tensor(tok.convert_tokens_to_ids(sc["tokens"])).cuda()
+    mids = torch.tensor(sc["values"]).cuda()
+
+    def read(seqs, before, batch):
+        ec = []
+        for b in range(0, len(seqs), batch):
+            ss = seqs[b:b + batch]
+            T = max(map(len, ss))
+            ids = torch.full((len(ss), T), tok.pad_token_id)
+            att = torch.zeros((len(ss), T), dtype=torch.long)
+            for j, s in enumerate(ss):
+                ids[j, :len(s)] = torch.tensor(s)
+                att[j, :len(s)] = 1
+            before(b, len(ss))
+            last = torch.tensor([len(s) - 1 for s in ss]).cuda()
+            with torch.no_grad():
+                lg = model(input_ids=ids.cuda(), attention_mask=att.cuda()).logits
+            pr = lg[torch.arange(len(ss)).cuda(), last].float().softmax(-1)[:, labels]
+            ec.append(((pr / pr.sum(-1, keepdim=True)) * mids).sum(-1).cpu())
+        return torch.cat(ec).numpy()
+
+    return read
+
+
+@app.function(gpu=GPU, volumes={"/cache": cache, "/vol": vol}, secrets=[hf_secret],
+              timeout=4 * 3600, memory=65536)
+def swap_fn(cfg: dict, items: list[dict], layers: list[int], n_pairs: int = 300,
+            batch: int = 100) -> dict:
+    """Second causal test: overwrite the recipient's residual at PANL after decoder layer l with
+    a donor item's cached PANL residual at the same layer, then read expected confidence.
+    Terciles of expected confidence over all clean items. Conditions, `n_pairs` each, distinct
+    recipients: high->low and low->high (donor from the opposite tercile), low->low and
+    high->high (another item of the same tercile: the control), and self->low / self->high (the
+    recipient's own cached fp16 residual: measures the cache round-trip, should be ~0)."""
+    import numpy as np
+    import pandas as pd
+    import torch
+
+    src = Path("/vol") / cfg["run"]
+    d = pd.read_parquet(src / "behaviour.parquet").set_index("item")
+    act_items = np.load(src / "act_items.npy")
+    row_of = {int(it): k for k, it in enumerate(act_items)}
+    panl = np.load(src / "act_PANL.npy", mmap_mode="r")
+    ec = d.loc[act_items, "expected_conf"].values
+    lo_t, hi_t = np.quantile(ec, [1 / 3, 2 / 3])
+    low, high = act_items[ec <= lo_t], act_items[ec >= hi_t]
+    rng = np.random.default_rng(cfg["seed"])
+
+    def pick_same(rec, pool):
+        out = []
+        for r in rec:
+            while True:
+                x = rng.choice(pool)
+                if x != r:
+                    out.append(x)
+                    break
+        return np.array(out)
+
+    rec_low = rng.choice(low, n_pairs, replace=False)
+    rec_high = rng.choice(high, n_pairs, replace=False)
+    conds = {"high->low": (rec_low, rng.choice(high, n_pairs, replace=False)),
+             "low->high": (rec_high, rng.choice(low, n_pairs, replace=False)),
+             "low->low": (rec_low, pick_same(rec_low, low)),
+             "high->high": (rec_high, pick_same(rec_high, high)),
+             "self->low": (rec_low, rec_low), "self->high": (rec_high, rec_high)}
+
+    tok, model = _load(cfg)
+    read = _reader(tok, model, cfg)
+    state = {"layer": None}
+
+    def hook(layer_idx):
+        def f(mod, inp, out):
+            if state["layer"] != layer_idx:
+                return out
+            h = out[0] if isinstance(out, tuple) else out
+            h[state["rows"], state["cols"]] = state["vals"].to(h.dtype)
+            return out
+        return f
+
+    handles = [model.model.layers[layer - 1].register_forward_hook(hook(layer))
+               for layer in layers]
+    seq_cache = {}
+    base = {}
+    for rec in ("low", "high"):
+        ids = rec_low if rec == "low" else rec_high
+        seq_cache[rec] = _rebuild(tok, cfg, d, items, ids)
+        state["layer"] = None
+        base[rec] = read(seq_cache[rec][0], lambda b, n: None, batch)
+    res = {}
+    for name, (rec_ids, don_ids) in conds.items():
+        seqs, P = seq_cache["low" if rec_ids is rec_low else "high"]
+        b0 = base["low" if rec_ids is rec_low else "high"]
+        for layer in layers:
+            don = torch.tensor(np.stack([panl[row_of[int(x)], layer] for x in don_ids])
+                               .astype(np.float32))
+
+            def before(b, n, don=don):
+                state["rows"] = torch.arange(n).cuda()
+                state["cols"] = torch.tensor([P[b + j]["PANL"] for j in range(n)]).cuda()
+                state["vals"] = don[b:b + n].cuda()
+
+            state["layer"] = layer
+            res[f"{name}|{layer}"] = (read(seqs, before, batch) - b0).tolist()
+        print(name, flush=True)
+    state["layer"] = None
+    for h in handles:
+        h.remove()
+    out = {"layers": layers, "n_pairs": n_pairs, "terciles": [float(lo_t), float(hi_t)],
+           "sd_expected_conf": float(ec.std(ddof=1)),
+           "pairs": {k: [[int(a) for a in r], [int(b) for b in dn]] for k, (r, dn) in conds.items()},
+           "base_low": base["low"].tolist(), "base_high": base["high"].tolist(),
+           "stored_low": d.loc[rec_low, "expected_conf"].tolist(),
+           "stored_high": d.loc[rec_high, "expected_conf"].tolist(),
+           "donor_conf": {k: d.loc[dn, "expected_conf"].tolist() for k, (_, dn) in conds.items()},
+           "shifts": res}
+    (src / "swap.json").write_text(json.dumps(out))
+    vol.commit()
+    return out
+
+
 @app.function(gpu=GPU, volumes={"/cache": cache, "/vol": vol}, secrets=[hf_secret],
               timeout=4 * 3600, memory=65536)
 def steer_fn(cfg: dict, items: list[dict], layers: list[int], n_steer: int = 300,
@@ -323,7 +485,6 @@ def steer_fn(cfg: dict, items: list[dict], layers: list[int], n_steer: int = 300
     import numpy as np
     import pandas as pd
     import torch
-    from panl.common import LETTERS, MIDPOINTS, POSITIONS, make_prompt
 
     src = Path("/vol") / cfg["run"]
     d = pd.read_parquet(src / "behaviour.parquet").set_index("item")
@@ -344,31 +505,9 @@ def steer_fn(cfg: dict, items: list[dict], layers: list[int], n_steer: int = 300
         rnd[layer] = r / r.norm()
 
     tok, model = _load(cfg)
-    spaced = torch.tensor([tok.convert_tokens_to_ids("Ġ" + c) for c in LETTERS]).cuda()
-    mids = torch.tensor(MIDPOINTS).cuda()
-    conf_ids = tok.encode("Confidence:", add_special_tokens=False)
-    by_item = {it["item"]: it for it in items}
     st_items = act_items[half_b]
-    # Rebuild each cached sequence: prompt + the generated answer ids + 'Confidence:'.
-    # Runs before answer_ids was stored only have the per-token strings; map those back and
-    # refuse any string that more than one id decodes to.
-    if "answer_ids" not in d.columns:
-        by_str = {}
-        for i in range(len(tok)):
-            by_str.setdefault(tok.decode([i]), []).append(i)
-    seqs, P = [], []
-    for it in st_items:
-        r = d.loc[it]
-        p_ids = tok.encode(_render(tok, make_prompt(cfg["prompt"], by_item[it]["question"])),
-                           add_special_tokens=False)
-        if "answer_ids" in d.columns:
-            a_ids = list(r["answer_ids"])
-        else:
-            assert all(len(by_str[s]) == 1 for s in r["answer_tokens"]), (it, r["answer_tokens"])
-            a_ids = [by_str[s][0] for s in r["answer_tokens"]]
-        seqs.append(p_ids + a_ids + conf_ids)
-        P.append({p: int(r[f"pos_{p}"]) for p in POSITIONS})
-        assert len(seqs[-1]) - 1 == P[-1]["CC"], (it, len(seqs[-1]), P[-1])
+    seqs, P = _rebuild(tok, cfg, d, items, st_items)
+    read = _reader(tok, model, cfg)
 
     state = {"layer": None, "pos": None, "vec": None, "scale": 0.0, "rows": None}
 
@@ -387,25 +526,13 @@ def steer_fn(cfg: dict, items: list[dict], layers: list[int], n_steer: int = 300
     handles = [model.model.layers[layer - 1].register_forward_hook(hook(layer))
                for layer in layers]
 
+    def before(b, n):
+        state["rows"] = torch.arange(n).cuda()
+        state["cols"] = (torch.tensor([P[b + j][state["pos"]] for j in range(n)]).cuda()
+                         if state["pos"] else None)
+
     def run_all():
-        ec = []
-        for b in range(0, len(seqs), batch):
-            ss = seqs[b:b + batch]
-            T = max(map(len, ss))
-            ids = torch.full((len(ss), T), tok.pad_token_id)
-            att = torch.zeros((len(ss), T), dtype=torch.long)
-            for j, s in enumerate(ss):
-                ids[j, :len(s)] = torch.tensor(s)
-                att[j, :len(s)] = 1
-            state["rows"] = torch.arange(len(ss)).cuda()
-            state["cols"] = (torch.tensor([P[b + j][state["pos"]] for j in range(len(ss))]).cuda()
-                             if state["pos"] else None)
-            cc = torch.tensor([len(s) - 1 for s in ss]).cuda()
-            with torch.no_grad():
-                lg = model(input_ids=ids.cuda(), attention_mask=att.cuda()).logits
-            pr = lg[torch.arange(len(ss)).cuda(), cc].float().softmax(-1)[:, spaced]
-            ec.append(((pr / pr.sum(-1, keepdim=True)) * mids).sum(-1).cpu())
-        return torch.cat(ec).numpy()
+        return read(seqs, before, batch)
 
     base = run_all()
     stored = d.loc[st_items, "expected_conf"].values
@@ -455,8 +582,11 @@ def pilot(config: str = "configs/minimal.yaml"):
 
 @app.local_entrypoint()
 def run(config: str = "configs/minimal.yaml", limit: int = 0):
-    """Steps 2-3 on all items (or the first `limit`, for a smoke test into <run>-smoke/)."""
+    """Steps 2-3 on the config's items (`n_run_items` of them if set, else all), or the first
+    `limit` for a smoke test into <run>-smoke/."""
     cfg, items = _cfg_items(config, limit or None)
+    if not limit and cfg.get("n_run_items"):
+        items = items[:cfg["n_run_items"]]
     if limit:
         cfg = {**cfg, "run": cfg["run"] + "-smoke"}
     res = run_fn.remote(cfg, items)
@@ -464,6 +594,17 @@ def run(config: str = "configs/minimal.yaml", limit: int = 0):
     out.mkdir(parents=True, exist_ok=True)
     (out / "run_summary.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
+
+
+@app.local_entrypoint()
+def swap(config: str = "configs/minimal.yaml", n_pairs: int = 300):
+    """Cross-item PANL activation swap, layers 8-18; reads the run's cached behaviour/residuals."""
+    cfg, items = _cfg_items(config)
+    res = swap_fn.remote(cfg, items, list(range(8, 19)), n_pairs)
+    out = HERE / "results" / cfg["run"]
+    (out / "swap.json").write_text(json.dumps(res))
+    b, s = res["base_low"] + res["base_high"], res["stored_low"] + res["stored_high"]
+    print("base vs stored, max |diff|:", max(abs(x - y) for x, y in zip(b, s)))
 
 
 @app.local_entrypoint()

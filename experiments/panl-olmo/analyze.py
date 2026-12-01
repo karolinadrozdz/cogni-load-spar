@@ -20,7 +20,7 @@ from joblib import Parallel, delayed
 from scipy.stats import mannwhitneyu
 from sklearn.linear_model import LinearRegression, LogisticRegression, RidgeCV
 from sklearn.metrics import r2_score, roc_auc_score
-from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
@@ -28,7 +28,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).parent))
-from panl.common import LETTERS, POSITIONS  # noqa: E402
+from panl.common import POSITIONS  # noqa: E402
 
 HERE = Path(__file__).parent
 B = 1000
@@ -36,14 +36,28 @@ ALPHAS = np.logspace(-1, 6, 15)
 LP = ["lp_mean", "lp_sum", "lp_min", "lp_first"]
 
 
-def boot(fn, *arrs, seed=0):
-    """Point estimate and percentile 95% CI of fn(*arrs) over item resamples."""
+def make_folds(strat, groups, seed):
+    """5 CV folds, grouped by question so that duplicate questions (TriviaQA rc.nocontext
+    repeats questions) never sit in both train and test; stratified on correctness."""
+    return list(StratifiedGroupKFold(5, shuffle=True, random_state=seed).split(
+        np.zeros(len(strat)), strat, groups))
+
+
+def boot(fn, *arrs, seed=0, groups=None):
+    """Point estimate and percentile 95% CI of fn(*arrs) over resamples of items, or of whole
+    groups (questions) when `groups` is given, so duplicates are resampled together."""
     rng = np.random.default_rng(seed)
     n = len(arrs[0])
     point = fn(*arrs)
+    if groups is not None:
+        _, inv = np.unique(groups, return_inverse=True)
+        members = [np.flatnonzero(inv == g) for g in range(inv.max() + 1)]
     vals = []
     for _ in range(B):
-        i = rng.integers(0, n, n)
+        if groups is None:
+            i = rng.integers(0, n, n)
+        else:
+            i = np.concatenate([members[g] for g in rng.integers(0, len(members), len(members))])
         try:
             vals.append(fn(*(a[i] for a in arrs)))
         except ValueError:  # a resample with one class
@@ -62,19 +76,19 @@ def max_share(c):
     return np.bincount(c, minlength=10).max() / len(c)
 
 
-def oof_ridge(X, y, seed):
+def oof_ridge(X, y, folds):
     pred = np.zeros(len(y))
-    for tr, te in KFold(5, shuffle=True, random_state=seed).split(X):
+    for tr, te in folds:
         m = make_pipeline(StandardScaler(), RidgeCV(alphas=ALPHAS)).fit(X[tr], y[tr])
         pred[te] = m.predict(X[te])
     return pred
 
 
-def oof_ridge_resid(X, Z, y, seed):
+def oof_ridge_resid(X, Z, y, folds):
     """Log-prob baseline (OLS on Z), then ridge on X for its residual, both fit in-fold.
     Returns out-of-fold predictions of the baseline alone and of baseline + X."""
     base, full = np.zeros(len(y)), np.zeros(len(y))
-    for tr, te in KFold(5, shuffle=True, random_state=seed).split(X):
+    for tr, te in folds:
         ols = LinearRegression().fit(Z[tr], y[tr])
         r = y[tr] - ols.predict(Z[tr])
         m = make_pipeline(StandardScaler(), RidgeCV(alphas=ALPHAS)).fit(X[tr], r)
@@ -83,40 +97,42 @@ def oof_ridge_resid(X, Z, y, seed):
     return base, full
 
 
-def oof_logit(X, y, C, seed):
+def oof_logit(X, y, C, folds):
     pred = np.zeros(len(y))
-    for tr, te in StratifiedKFold(5, shuffle=True, random_state=seed).split(X, y):
+    for tr, te in folds:
         m = make_pipeline(StandardScaler(), LogisticRegression(C=C, max_iter=2000))
         pred[te] = m.fit(X[tr], y[tr]).decision_function(X[te])
     return pred
 
 
-def probe_cell(path, pos, layer, conf, corr, Z, C, seed):
+def probe_cell(path, pos, layer, conf, corr, Z, C, folds, groups):
     X = np.load(path, mmap_mode="r")[:, layer].astype(np.float32)
-    pr = oof_ridge(X, conf, seed)
-    pc = oof_logit(X, corr, C, seed)
-    out = {"pos": pos, "layer": layer, "r2": boot(r2_score, conf, pr),
-           "auroc": boot(roc_auc_score, corr, pc)}
+    pr = oof_ridge(X, conf, folds)
+    pc = oof_logit(X, corr, C, folds)
+    out = {"pos": pos, "layer": layer, "r2": boot(r2_score, conf, pr, groups=groups),
+           "auroc": boot(roc_auc_score, corr, pc, groups=groups)}
     if pos == "PANL":
-        base, full = oof_ridge_resid(X, Z, conf, seed)
-        out["r2_lp_only"] = boot(r2_score, conf, base)
-        out["r2_lp_plus_panl"] = boot(r2_score, conf, full)
+        base, full = oof_ridge_resid(X, Z, conf, folds)
+        out["r2_lp_only"] = boot(r2_score, conf, base, groups=groups)
+        out["r2_lp_plus_panl"] = boot(r2_score, conf, full, groups=groups)
         out["unique_r2_panl"] = boot(lambda y, a, b: r2_score(y, b) - r2_score(y, a),
-                                     conf, base, full)
+                                     conf, base, full, groups=groups)
     return out
 
 
 def behaviour(d):
     y, e, c = d.correct.values, d.expected_conf.values, d.conf_class.values
+    g = d.question_id.values
     return {
-        "n": len(d), "accuracy": boot(np.mean, y),
-        "class_hist": {LETTERS[k]: int((c == k).sum()) for k in range(10)},
-        "max_class_share": boot(max_share, c),
-        "auroc_expected_conf": boot(roc_auc_score, y, e),
-        "auroc_lp_mean": boot(roc_auc_score, y, d.lp_mean.values),
-        **{f"auroc_{k}": boot(roc_auc_score, y, d[k].values) for k in LP[1:]},
-        "ece": boot(ece, e, y.astype(float)),
-        "mean_expected_conf": boot(np.mean, e),
+        "n": len(d), "n_questions": int(d.question_id.nunique()),
+        "accuracy": boot(np.mean, y, groups=g),
+        "class_hist": bin_hist(c),
+        "max_class_share": boot(max_share, c, groups=g),
+        "auroc_expected_conf": boot(roc_auc_score, y, e, groups=g),
+        "auroc_lp_mean": boot(roc_auc_score, y, d.lp_mean.values, groups=g),
+        **{f"auroc_{k}": boot(roc_auc_score, y, d[k].values, groups=g) for k in LP[1:]},
+        "ece": boot(ece, e, y.astype(float), groups=g),
+        "mean_expected_conf": boot(np.mean, e, groups=g),
     }
 
 
@@ -137,6 +153,24 @@ def plot_layers(cells, key, ylabel, path, title):
     plt.close(fig)
 
 
+def bin_hist(c):
+    return {f"{10 * k}-{10 * k + 10}": int((c == k).sum()) for k in range(10)}
+
+
+def load_run(cfg):
+    """(clean items in activation order, all items), both with question_id attached."""
+    cache = HERE / "cache" / cfg["run"]
+    data = cfg["data"]
+    q = pd.read_parquet(HERE / "data" / f"triviaqa_{data['n_items']}_seed{data['seed']}.parquet")
+    d_all = pd.read_parquet(cache / "behaviour.parquet").merge(q[["item", "question_id"]],
+                                                              on="item")
+    items = np.load(cache / "act_items.npy")
+    d = d_all.set_index("item").loc[items].reset_index()
+    assert d.pos_ok.all()
+    d["conf_class"] = d.conf_class.astype(int)  # float in the parquet: NaN on non-ok rows
+    return d, d_all
+
+
 def main(cfg_path):
     cfg = yaml.safe_load(open(cfg_path))
     cache = HERE / "cache" / cfg["run"]
@@ -144,12 +178,11 @@ def main(cfg_path):
     (res / "figures").mkdir(parents=True, exist_ok=True)
     seed = cfg["seed"]
 
-    d_all = pd.read_parquet(cache / "behaviour.parquet")
-    items = np.load(cache / "act_items.npy")
-    d = d_all.set_index("item").loc[items].reset_index()
-    assert d.pos_ok.all()
-    d["conf_class"] = d.conf_class.astype(int)  # float in the parquet: NaN on non-ok rows
-    m = {"n_items": len(d_all), "n_pos_ok": len(d),
+    d, d_all = load_run(cfg)
+    groups = d.question_id.values
+    folds = make_folds(d.correct.values, groups, seed)
+    m = {"n_items": len(d_all), "n_pos_ok": len(d), "n_questions": int(d.question_id.nunique()),
+         "cv": "StratifiedGroupKFold(5) by question_id; bootstrap over questions",
          "pos_reasons": d_all.pos_reason.value_counts().to_dict(),
          "masked": int(d_all.masked.sum()),
          "masked_tokens": d_all.masked_token.value_counts().to_dict(),
@@ -164,7 +197,7 @@ def main(cfg_path):
             "n_masked": len(mk), "mean_conf_masked": float(mk.expected_conf.mean()),
             "mean_conf_rest": float(um.expected_conf.mean()),
             "mannwhitney_p": float(mannwhitneyu(mk.expected_conf, um.expected_conf).pvalue),
-            "class_hist_masked": {LETTERS[k]: int((mk.conf_class == k).sum()) for k in range(10)},
+            "class_hist_masked": bin_hist(mk.conf_class.values),
             "accuracy_masked": float(mk.correct.mean())}
 
     conf, corr = d.expected_conf.values, d.correct.values
@@ -172,7 +205,7 @@ def main(cfg_path):
     L1 = np.load(cache / "act_PANL.npy", mmap_mode="r").shape[1]
     jobs = [(cache / f"act_{p}.npy", p, layer) for p in POSITIONS for layer in range(L1)]
     cells = Parallel(n_jobs=-1, verbose=5)(
-        delayed(probe_cell)(path, p, layer, conf, corr, Z, 0.001, seed)
+        delayed(probe_cell)(path, p, layer, conf, corr, Z, 0.001, folds, groups)
         for path, p, layer in jobs)
     m["cells"] = cells
     peak = {p: max((c for c in cells if c["pos"] == p), key=lambda c: c["r2"]["est"])
