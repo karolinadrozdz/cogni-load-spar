@@ -1,0 +1,22 @@
+# §6 stage run, sft checkpoint: plain-text few-shot option B (0-100 scale), 2,000 unique questions.
+# Phase 1 caches AC and PANL; Phase 2 (commit/abstain, random exemplar decisions, abstain letter
+# alternating by item) runs on the clean items.
+run: s6_sft
+model: allenai/Olmo-3-7B-Instruct-SFT
+revision: e1452fc572d51966ff4aaeb25118b891eb93e549
+dtype: bfloat16
+
+data:
+  repo: mandarjoshi/trivia_qa
+  revision: 0f7faf33a3908546c6fd5b73a660e0f8ff173c2f
+  file: rc.nocontext/validation-00000-of-00001.parquet
+  unique: true
+  seed: 0
+
+format: fewshot
+fewshot: {k: 8}
+prompt: numeric100
+n_run_items: 2000
+cache_positions: [AC, PANL]
+max_answer_tokens: 32
+seed: 0

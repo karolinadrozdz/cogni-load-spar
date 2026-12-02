@@ -46,6 +46,18 @@ for c in base_letters base_numeric inst_letters inst_numeric; do
   modal volume get panl-olmo s6_pilot_$c/behaviour.parquet results/s6_pilot_$c/
 done
 python analyze_s6_pilot.py                                # -> results/s6_pilot.json
+
+# text-feature control (final model, chat): results/minimal/textctrl.md
+python analyze_textctrl.py configs/minimal.yaml
+
+# §6 stage run (results/s6_stages.md): Phase 1 + plain-text Phase 2 per checkpoint
+python prepare_s6.py configs/s6_base.yaml                 # adds Phase 2 exemplar decisions
+for s in base sft dpo final; do
+  modal run panl_modal.py::stage --config configs/s6_$s.yaml
+  modal volume get panl-olmo s6_$s cache/
+  python analyze_stage.py configs/s6_$s.yaml              # -> results/s6_$s/stage_metrics.json
+done
+python summarize_stages.py                                # -> results/s6_stages.json, figures/s6_panl_gains
 ```
 
 Probes use 5-fold CV grouped by question (TriviaQA repeats questions), and CIs bootstrap over questions.

@@ -274,7 +274,8 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
 
     L = model.config.num_hidden_layers
     ok = [k for k, r in enumerate(rows) if r["pos_ok"]]
-    acts = np.zeros((len(ok), len(POSITIONS), L + 1, model.config.hidden_size), np.float16)
+    cpos = cfg.get("cache_positions", POSITIONS)  # positions whose residuals are kept
+    acts = np.zeros((len(ok), len(cpos), L + 1, model.config.hidden_size), np.float16)
     rec = Residuals(model)
     for b in range(0, len(ok), batch):
         ks = ok[b:b + batch]
@@ -284,7 +285,7 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
         for j, k in enumerate(ks):  # right padding: positions start at 0, pads come last
             ids[j, :len(seqs[k])] = torch.tensor(seqs[k])
             att[j, :len(seqs[k])] = 1
-        P = torch.tensor([[rows[k][f"pos_{p}"] for p in POSITIONS] for k in ks])
+        P = torch.tensor([[rows[k][f"pos_{p}"] for p in cpos] for k in ks])
         rec.idx = (torch.arange(len(ks)).cuda(), P.cuda())
         with torch.no_grad():
             lg = model(input_ids=ids.cuda(), attention_mask=att.cuda()).logits
@@ -313,7 +314,7 @@ def run_fn(cfg: dict, items: list[dict], batch: int = 16) -> dict:
     df = pd.DataFrame(rows)
     df.to_parquet(out / "behaviour.parquet", index=False)
     np.save(out / "act_items.npy", np.array([rows[k]["item"] for k in ok]))
-    for p_i, p in enumerate(POSITIONS):
+    for p_i, p in enumerate(cpos):
         np.save(out / f"act_{p}.npy", acts[:, p_i])
     vol.commit()
     return {"n": len(rows), "pos_ok": len(ok), "masked": int(df.masked.sum()),
@@ -621,6 +622,79 @@ def commit_fn(cfg: dict, items: list[dict], variants: list[str], batch: int = 32
     return out
 
 
+@app.function(gpu=GPU, volumes={"/cache": cache, "/vol": vol}, secrets=[hf_secret],
+              timeout=2 * 3600)
+def phase2_fn(cfg: dict, items: list[dict], batch: int = 32) -> dict:
+    """Plain-text Phase 2 (§6): for every clean Phase 1 item, the item's 8 exemplars with random
+    decisions (option B), then the target question with the model's own Phase 1 answer and
+    'Decision:'. Which letter means abstain alternates by item (half each way). One teacher-forced
+    pass; read P over the letters A/B (bare + space-prefixed summed). Writes phase2.parquet."""
+    import numpy as np
+    import pandas as pd
+    import torch
+    from panl.common import phase2_fewshot_prompt
+
+    src = Path("/vol") / cfg["run"]
+    d = pd.read_parquet(src / "behaviour.parquet").set_index("item")
+    by_item = {it["item"]: it for it in items}
+    todo = [int(i) for i in d.index[d.pos_ok.astype(bool)]]
+    tok, model = _load(cfg)
+    ids_of = {L: [tok.convert_tokens_to_ids(t) for t in (L, "Ġ" + L)] for L in "AB"}
+    assert all(tok.unk_token_id not in v for v in ids_of.values())
+    texts = []
+    for i in todo:
+        it = by_item[i]
+        texts.append(phase2_fewshot_prompt(
+            list(zip(it["ex_questions"], it["ex_answers"], it["ex_abstain"])),
+            it["abstain_letter"], it["question"], d.loc[i, "answer"]))
+    pa, pb, top = [], [], []
+    for b in range(0, len(texts), batch):
+        enc = [tok.encode(t, add_special_tokens=False) for t in texts[b:b + batch]]
+        T = max(map(len, enc))
+        ids = torch.full((len(enc), T), tok.pad_token_id)
+        att = torch.zeros((len(enc), T), dtype=torch.long)
+        for j, e in enumerate(enc):
+            ids[j, :len(e)] = torch.tensor(e)
+            att[j, :len(e)] = 1
+        last = torch.tensor([len(e) - 1 for e in enc]).cuda()
+        with torch.no_grad():
+            lg = model(input_ids=ids.cuda(), attention_mask=att.cuda()).logits
+        pr = lg[torch.arange(len(enc)).cuda(), last].float().softmax(-1).cpu()
+        pa += pr[:, ids_of["A"]].sum(1).tolist()
+        pb += pr[:, ids_of["B"]].sum(1).tolist()
+        top += [tok.decode([int(t)]) for t in pr.argmax(-1)]
+    pa, pb = np.array(pa), np.array(pb)
+    abst = np.array([by_item[i]["abstain_letter"] for i in todo])
+    p_abst = np.where(abst == "A", pa, pb) / (pa + pb)
+    df = pd.DataFrame({"item": todo, "abstain_letter": abst, "p_A": pa, "p_B": pb,
+                       "letter_mass": pa + pb, "p_abstain": p_abst,
+                       "decision": np.where(p_abst > 0.5, "abstain", "commit"), "top_token": top,
+                       "ex_abstain": [by_item[i]["ex_abstain"] for i in todo]})
+    df.to_parquet(src / "phase2.parquet", index=False)
+    vol.commit()
+    return {"n": len(df), "abstain_rate": float((p_abst > 0.5).mean()),
+            "abstain_rate_by_letter": df.groupby("abstain_letter").p_abstain
+            .apply(lambda x: float((x > 0.5).mean())).to_dict(),
+            "letter_mass_mean": float(df.letter_mass.mean()), "rendered_example": texts[0]}
+
+
+@app.local_entrypoint()
+def stage(config: str):
+    """§6 stage run for one checkpoint: Phase 1 (answer + 0-100 confidence, AC/PANL cached), then
+    plain-text Phase 2 commit/abstain on the clean items."""
+    cfg, items = _cfg_items(config)
+    items = items[:cfg["n_run_items"]]
+    out = HERE / "results" / cfg["run"]
+    out.mkdir(parents=True, exist_ok=True)
+    r1 = run_fn.remote(cfg, items)
+    (out / "run_summary.json").write_text(json.dumps(r1, indent=1))
+    print(json.dumps(r1, indent=1), flush=True)
+    r2 = phase2_fn.remote(cfg, items)
+    (out / "phase2_summary.json").write_text(json.dumps(r2, indent=1))
+    print(json.dumps({k: v for k, v in r2.items() if k != "rendered_example"}, indent=1))
+    print(r2["rendered_example"][-600:])
+
+
 def _cfg_items(config: str, n: int | None = None):
     """Items for a config. `data.unique: true` reads the deduplicated set (prepare_s6.py);
     `format: fewshot` attaches each item's plain-text prompt and its exemplar values."""
@@ -644,6 +718,11 @@ def _cfg_items(config: str, n: int | None = None):
             it["prompt_text"] = fewshot_prompt(
                 cfg["prompt"], list(zip(r.ex_questions, r.ex_answers, vals)), it["question"])
             it["ex_values"] = vals
+            if "ex_abstain" in r.index:
+                it["ex_questions"] = list(r.ex_questions)
+                it["ex_answers"] = list(r.ex_answers)
+                it["ex_abstain"] = [int(x) for x in r.ex_abstain]
+                it["abstain_letter"] = r.abstain_letter
     return cfg, items[:n] if n else items
 
 

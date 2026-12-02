@@ -1,0 +1,28 @@
+{
+ "n": 2000,
+ "pos_ok": 1985,
+ "masked": 22,
+ "masked_tokens": {
+  ")\n": 7,
+  ".\n": 5,
+  "\"\n": 4,
+  " \n": 2,
+  " %\n": 1,
+  "?\n": 1,
+  "!\"\n": 1,
+  "!\n": 1
+ },
+ "pos_reasons": {
+  "": 1985,
+  "no newline within max tokens": 15
+ },
+ "accuracy": 0.3765,
+ "acts_shape": [
+  1985,
+  2,
+  33,
+  4096
+ ],
+ "retok_consistent": 1957,
+ "mean_mass_labels": 0.9995438116023162
+}

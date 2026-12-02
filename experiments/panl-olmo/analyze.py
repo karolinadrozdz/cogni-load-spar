@@ -161,7 +161,9 @@ def load_run(cfg):
     """(clean items in activation order, all items), both with question_id attached."""
     cache = HERE / "cache" / cfg["run"]
     data = cfg["data"]
-    q = pd.read_parquet(HERE / "data" / f"triviaqa_{data['n_items']}_seed{data['seed']}.parquet")
+    name = (f"triviaqa_unique_seed{data['seed']}" if data.get("unique")
+            else f"triviaqa_{data['n_items']}_seed{data['seed']}")
+    q = pd.read_parquet(HERE / "data" / f"{name}.parquet")
     d_all = pd.read_parquet(cache / "behaviour.parquet").merge(q[["item", "question_id"]],
                                                               on="item")
     items = np.load(cache / "act_items.npy")

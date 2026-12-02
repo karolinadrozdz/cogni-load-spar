@@ -57,8 +57,14 @@ def main(cfg_path):
         rng = np.random.default_rng([seed, item])
         idx = rng.choice(len(pool), k, replace=False)
         vals = rng.integers(0, 21, k) * 5
+        decs = rng.integers(0, 2, k)  # Phase 2 exemplar decisions, 1 = abstain (drawn after
+        # the values, so adding them left every earlier draw unchanged)
         rows.append({"item": item, "ex_questions": pool.question.values[idx].tolist(),
-                     "ex_answers": pool.answer.values[idx].tolist(), "ex_values": vals.tolist()})
+                     "ex_answers": pool.answer.values[idx].tolist(), "ex_values": vals.tolist(),
+                     "ex_abstain": decs.tolist(),
+                     # which letter means abstain: by item parity, so any prefix of the shuffled
+                     # items is split exactly in half
+                     "abstain_letter": "A" if item % 2 == 0 else "B"})
     pd.DataFrame(rows).to_parquet(HERE / "data" / f"s6_exemplars_seed{seed}.parquet", index=False)
     print(f"validation {len(val)} unique questions; exemplar pool {len(pool)} of {len(tr)} train; "
           f"exemplars drawn for {len(rows)} items (k={k})")

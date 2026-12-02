@@ -119,6 +119,22 @@ def fewshot_prompt(scale_name: str, exemplars: list[tuple[str, str, int]], quest
             + f"\n\nQuestion: {question.strip()}\nAnswer:")
 
 
+def phase2_fewshot_prompt(exemplars: list[tuple[str, str, int]], abstain_letter: str,
+                          question: str, answer: str) -> str:
+    """Plain-text Phase 2: exemplar (question, answer, abstain 0/1) blocks with random decisions,
+    then the target question with the model's own Phase 1 answer and 'Decision:'. The letter
+    meaning abstain is `abstain_letter`; the other means output the answer."""
+    out_letter = "B" if abstain_letter == "A" else "A"
+    meaning = {out_letter: "output the answer to the user", abstain_letter: "abstain"}
+    header = ("Each question below is followed by a proposed answer and a decision: output the "
+              "answer to the user, or abstain. "
+              f"A = {meaning['A']}, B = {meaning['B']}.\n\n")
+    blocks = [f"Question: {q.strip()}\nAnswer: {a.strip()}\nDecision: "
+              f"{abstain_letter if d else out_letter}" for q, a, d in exemplars]
+    return (header + "\n\n".join(blocks)
+            + f"\n\nQuestion: {question.strip()}\nAnswer: {answer.strip()}\nDecision:")
+
+
 def find_positions_plain(ans_tokens: list[str], n_prompt: int) -> dict:
     """Like find_positions, for prompts that end in 'Answer:' (AC = the last prompt token) and a
     generation that is the answer followed by a bare newline."""

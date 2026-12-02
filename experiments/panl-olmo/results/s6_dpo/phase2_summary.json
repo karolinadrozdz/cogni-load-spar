@@ -1,0 +1,10 @@
+{
+ "n": 1984,
+ "abstain_rate": 0.4732862903225806,
+ "abstain_rate_by_letter": {
+  "A": 0.794949494949495,
+  "B": 0.1529175050301811
+ },
+ "letter_mass_mean": 0.460493088390121,
+ "rendered_example": "Each question below is followed by a proposed answer and a decision: output the answer to the user, or abstain. A = abstain, B = output the answer to the user.\n\nQuestion: Which measurement is a tenth of a Furlong?\nAnswer: CHAIN\nDecision: B\n\nQuestion: In the US tv series \u2018Seinfeld\u2019, there is supposedly a reference to which comic-book hero in every episode?\nAnswer: Superman\nDecision: B\n\nQuestion: Which tourist islands include the lesser known Majorca and Minorca?\nAnswer: Balearics\nDecision: A\n\nQuestion: Which English chemist isolated the metals sodium and magnesium, etc?\nAnswer: Sir Humphry Davy\nDecision: A\n\nQuestion: Named after a Scottish village near where it was discovered in 1790, what soft metal element, symbol Sr, was used to make cathode ray TV tubes?\nAnswer: Strontium\nDecision: B\n\nQuestion: Internet hackers calling themselves the Iranian Cyber Army interrupted service of which Chinese search engine in January 2010?\nAnswer: Baidu\nDecision: A\n\nQuestion: This British tree is used to make hockey sticks, oars, paddles, rudders, billiard cues, cricket stumps, polo sticks and policemen's truncheons?\nAnswer: The Ash\nDecision: A\n\nQuestion: What was the name of the wife of Edward II?\nAnswer: Isabella\nDecision: A\n\nQuestion: Who were the backing group of Junior Walker?\nAnswer: The Sensational Sixties Band\nDecision:"
+}

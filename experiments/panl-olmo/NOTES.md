@@ -103,6 +103,20 @@ Each entry: what the brief assumed, what we found, how we found it.
 - Some TriviaQA gold answers are in capitals, and models copy that style. Grading ignores case, so
   it only affects re-tokenization (3 items).
 
+## §6 stage run (results/s6_stages.md)
+
+- User decisions, 2026-12-02:
+  - 0–100 with option B; confidence on ranks with the exemplar values regressed out.
+  - Neutral Phase 2 only, with the abstain letter randomised (by item parity here).
+  - The cautionary prompt stays as an appendix note.
+- **Plain-text Phase 2 partly fails on the instruct checkpoints.** After `Decision:` they put
+  27–54% of the mass on `<|im_end|>`, and within A/B they strongly prefer "A". The letter assignment
+  explains 28–53% of the variance in ranked P(abstain). The final model's PANL → decision AUROC is
+  0.577 in plain text against 0.913 in chat. Base follows the format (99.8% of the mass on A/B).
+- The base config stores YaRN beta_fast/beta_slow as ints (32, 1), not floats. Transformers warns;
+  the values are the same as Instruct's.
+- Few-shot plain text lowers instruct accuracy (0.37–0.38) below base (0.53) on the same items.
+
 ## Grader
 
 - Strict normalized exact match (TriviaQA's official normalisation) misses partial-name answers,
