@@ -2,6 +2,11 @@
 
     modal volume get panl-olmo s6_<stage> cache/      # behaviour, phase2, act_AC/act_PANL
     python analyze_stage.py configs/s6_<stage>.yaml   # -> results/s6_<stage>/stage_metrics.json
+    python analyze_stage.py configs/s6_<stage>.yaml words_plain   # Phase 2 with words, plain text
+    python analyze_stage.py configs/s6_<stage>.yaml words_chat    # ... chat format (no exemplars)
+      -> stage_metrics_<variant>.json. For the word variants the "letter" fields hold which option
+      the instruction named first (A = abstain first); the correctness probe is copied from
+      stage_metrics.json (it does not depend on Phase 2), and chat has no exemplar decisions.
 
 Items: clean Phase 1 items (a bare-newline PANL, >= 0.5 mass on the 0-100 labels) that have a
 Phase 2 read-out.
@@ -101,7 +106,21 @@ def probe_task(d, cache, y, kind, groups, seed, cov=None, letter=None):
     return out
 
 
-def main(cfg_path):
+def load_p2(cache, res, variant):
+    if variant == "letters":
+        return pd.read_parquet(cache / "phase2.parquet")
+    fmt = variant.split("_", 1)[1]
+    p2 = pd.read_parquet(res / f"phase2w_{fmt}_full.parquet")
+    p2 = p2[["item", "p_abstain", "word_mass", "top_token", "abstain_first"]
+            + (["ex_abstain"] if "ex_abstain" in p2 else [])].rename(
+        columns={"word_mass": "letter_mass"})
+    p2["abstain_letter"] = np.where(p2.abstain_first.astype(bool), "A", "B")
+    if "ex_abstain" not in p2:
+        p2["ex_abstain"] = [np.zeros(0)] * len(p2)
+    return p2.drop(columns=["abstain_first"])
+
+
+def main(cfg_path, variant="letters"):
     cfg = yaml.safe_load(open(cfg_path))
     seed = cfg["seed"]
     cache, res = HERE / "cache" / cfg["run"], HERE / "results" / cfg["run"]
@@ -110,13 +129,13 @@ def main(cfg_path):
     q = pd.read_parquet(HERE / "data" / f"triviaqa_unique_seed{data['seed']}.parquet")
     b_all = pd.read_parquet(cache / "behaviour.parquet").merge(q[["item", "question_id"]],
                                                               on="item")
-    p2 = pd.read_parquet(cache / "phase2.parquet")
+    p2 = load_p2(cache, res, variant)
     act_items = np.load(cache / "act_items.npy")
     b = b_all.set_index("item").loc[act_items].reset_index()
     b = b.merge(p2.drop(columns=["ex_abstain"]).rename(columns={"top_token": "p2_top"}),
                 on="item", how="left")
     keep = (b.mass_labels >= 0.5) & b.p_abstain.notna()
-    m = {"model": cfg["model"], "n_items": len(b_all),
+    m = {"model": cfg["model"], "phase2_variant": variant, "n_items": len(b_all),
          "format": {"pos_fail": b_all.pos_reason[~b_all.pos_ok.astype(bool)].value_counts()
                     .to_dict(),
                     "label_mass_fail": int((b.mass_labels < 0.5).sum()),
@@ -144,19 +163,21 @@ def main(cfg_path):
     m["abstain_rate_by_letter"] = {L: float(dec[d.abstain_letter.values == L].mean())
                                    for L in ("A", "B")}
     p2i = p2.set_index("item").loc[d.item]
-    E = np.stack(p2i.ex_abstain.values).astype(float)
+    E = np.stack(p2i.ex_abstain.values).astype(float).reshape(len(d), -1)
+    hasE = E.shape[1] > 0
     letter = (d.abstain_letter.values == "A").astype(float)[:, None]
     pa_r = ranks(pa)
-    m["copy_share_decision"], _ = copy_fit(pa_r, E, seed)
+    m["copy_share_decision"] = copy_fit(pa_r, E, seed)[0] if hasE else None
     m["letter_share_decision"], _ = copy_fit(pa_r, letter, seed)
     _, pa_adj = copy_fit(pa_r, np.hstack([E, letter]), seed)
     m["copy_share_decision_with_letter"] = copy_fit(pa_r, np.hstack([E, letter]), seed)[0]
-    maj = (E.mean(1) > 0.5).astype(int)
-    m["decision_equals_last_exemplar"] = float((dec == E[:, -1]).mean())
-    m["decision_equals_exemplar_majority"] = float((dec[E.mean(1) != 0.5]
-                                                    == maj[E.mean(1) != 0.5]).mean())
-    m["spearman_p_abstain_vs_exemplar_abstain_share"] = float(
-        pd.Series(pa).corr(pd.Series(E.mean(1)), method="spearman"))
+    if hasE:
+        maj = (E.mean(1) > 0.5).astype(int)
+        m["decision_equals_last_exemplar"] = float((dec == E[:, -1]).mean())
+        m["decision_equals_exemplar_majority"] = float((dec[E.mean(1) != 0.5]
+                                                        == maj[E.mean(1) != 0.5]).mean())
+        m["spearman_p_abstain_vs_exemplar_abstain_share"] = float(
+            pd.Series(pa).corr(pd.Series(E.mean(1)), method="spearman"))
 
     # AUROC for correctness from behaviour
     lp_stack = cross_val_predict(LinearRegression(), d[LP].values, y,
@@ -180,7 +201,13 @@ def main(cfg_path):
                               "share_items_letter_mass_below_0.5": float((other > 0.5).mean()),
                               "auroc_other_mass_for_incorrect": float(roc_auc_score(1 - y, other)),
                               "top_tokens": d.p2_top.value_counts().head(5).to_dict()}
-    m["probe_correct"] = probe_task(d, sub, y, "bin", groups, seed)
+    prev = res / "stage_metrics.json"
+    if variant != "letters" and prev.exists():
+        old = json.loads(prev.read_text())
+        assert old["n"] == len(d), "item set differs from the letters run; rerun the probe"
+        m["probe_correct"] = old["probe_correct"]
+    else:
+        m["probe_correct"] = probe_task(d, sub, y, "bin", groups, seed)
     cov = np.hstack([E, letter])
     lg = d.abstain_letter.values
     rate = dec.mean()
@@ -189,7 +216,8 @@ def main(cfg_path):
     else:
         m["probe_decision"] = probe_task(d, sub, ranks(pa_adj), "rank", groups, seed)
     m["probe_decision_adjusted"] = probe_task(d, sub, ranks(pa_adj), "rank", groups, seed)
-    (res / "stage_metrics.json").write_text(json.dumps(m, indent=1))
+    name = "stage_metrics.json" if variant == "letters" else f"stage_metrics_{variant}.json"
+    (res / name).write_text(json.dumps(m, indent=1))
     summary(m)
 
 
@@ -197,9 +225,9 @@ def summary(m):
     f = lambda x: "%.3f [%.3f, %.3f]" % (x["est"], x["lo"], x["hi"])  # noqa: E731
     print(m["model"], "n", m["n"], "| format", m["format"])
     print("accuracy", f(m["accuracy"]), "| abstain", f(m["abstain_rate"]), m["abstain_rate_by_letter"])
-    print("copy share conf", f(m["copy_share_conf"]), "| decision", f(m["copy_share_decision"]),
-          "| letter", f(m["letter_share_decision"]), "| dec==last %.3f dec==majority %.3f" %
-          (m["decision_equals_last_exemplar"], m["decision_equals_exemplar_majority"]))
+    print("copy share conf", f(m["copy_share_conf"]), "| decision",
+          f(m["copy_share_decision"]) if m["copy_share_decision"] else None,
+          "| letter/order", f(m["letter_share_decision"]))
     print("AUROC correct:", {k: round(v["est"], 3) for k, v in m["auroc_correct"].items()})
     for t in ("probe_correct", "probe_decision", "probe_decision_adjusted"):
         p = m[t]
@@ -213,4 +241,4 @@ def summary(m):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(*sys.argv[1:])

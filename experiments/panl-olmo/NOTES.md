@@ -117,6 +117,16 @@ Each entry: what the brief assumed, what we found, how we found it.
   the values are the same as Instruct's.
 - Few-shot plain text lowers instruct accuracy (0.37–0.38) below base (0.53) on the same items.
 
+## Phase 2 with words (results/s6_phase2w_pilot.md)
+
+- In this tokenizer `" commit"` is one token and `" abstain"` is two (`Ġabst` + `ain`), so P(word)
+  is computed exactly by teacher forcing (all case and space forms), not from the first token.
+- With words, DPO and final still put 11-13% of the plain-text mass on `<|im_end|>`, and they favour
+  the option named **last** (order effect -22 to -23 points). The gate failed and the full run was not started.
+- In chat with words, abstention almost vanishes (0-3.5%), against 23.8% with letters. The binary
+  abstention rate depends on the labels at every stage, so only the ranking is usable.
+- Plain vs chat P(abstain) correlate only 0.17-0.30 (Spearman) at SFT/DPO/final.
+
 ## Grader
 
 - Strict normalized exact match (TriviaQA's official normalisation) misses partial-name answers,

@@ -58,6 +58,10 @@ for s in base sft dpo final; do
   python analyze_stage.py configs/s6_$s.yaml              # -> results/s6_$s/stage_metrics.json
 done
 python summarize_stages.py                                # -> results/s6_stages.json, figures/s6_panl_gains
+
+# Phase 2 with words (commit/abstain), plain + chat; pilot = first 200 items clean at all stages
+modal run panl_modal.py::phase2w --tag pilot --n 200      # 7 cells in parallel
+python analyze_phase2w.py --tag pilot                     # -> results/s6_phase2w_pilot.json
 ```
 
 Probes use 5-fold CV grouped by question (TriviaQA repeats questions), and CIs bootstrap over questions.

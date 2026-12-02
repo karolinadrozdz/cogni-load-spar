@@ -678,6 +678,140 @@ def phase2_fn(cfg: dict, items: list[dict], batch: int = 32) -> dict:
             "letter_mass_mean": float(df.letter_mass.mean()), "rendered_example": texts[0]}
 
 
+@app.function(gpu=GPU, volumes={"/cache": cache, "/vol": vol}, secrets=[hf_secret],
+              timeout=2 * 3600)
+def phase2w_fn(cfg: dict, items: list[dict], fmt: str, item_ids: list[int], tag: str,
+               batch: int = 16) -> dict:
+    """Phase 2 with the words commit/abstain, on the run's cached plain-text Phase 1 answers.
+    fmt 'plain': the option-B few-shot prompt (exemplar decisions as words). fmt 'chat': paper 3's
+    neutral single-turn prompt with words, wrapped in the chat template. The option named first
+    is abstain iff the item's abstain_letter is 'A' (alternates by item). P(word) is exact: the
+    product of its token probabilities (teacher-forced), summed over DECISION_FORMS. Writes
+    <run>/phase2w_<fmt>_<tag>.parquet."""
+    import numpy as np
+    import pandas as pd
+    import torch
+    from panl.common import DECISION_FORMS, commit_words_prompt, phase2_words_prompt
+
+    src = Path("/vol") / cfg["run"]
+    d = pd.read_parquet(src / "behaviour.parquet").set_index("item")
+    assert d.loc[item_ids, "pos_ok"].astype(bool).all()
+    by_item = {it["item"]: it for it in items}
+    tok, model = _load(cfg)
+    texts, first = [], []
+    for i in item_ids:
+        it = by_item[i]
+        af = it["abstain_letter"] == "A"
+        first.append(af)
+        if fmt == "plain":
+            texts.append(phase2_words_prompt(
+                list(zip(it["ex_questions"], it["ex_answers"], it["ex_abstain"])), af,
+                it["question"], d.loc[i, "answer"]))
+        elif fmt == "chat":
+            texts.append(_render(tok, commit_words_prompt(af, it["question"], d.loc[i, "answer"])))
+        else:
+            raise ValueError(fmt)
+    forms = [(w, s, tok.encode(s, add_special_tokens=False))
+             for w, ss in DECISION_FORMS.items() for s in ss]
+    firsts = {w: {ids[0] for ww, _, ids in forms if ww == w} for w in DECISION_FORMS}
+    assert not (firsts["commit"] & firsts["abstain"]), "first tokens must differ"
+    im_end = tok.convert_tokens_to_ids("<|im_end|>")
+    assert im_end != tok.unk_token_id
+    eos = tok.eos_token_id
+    enc_all = [tok.encode(t, add_special_tokens=False) for t in texts]
+
+    def logp_of(cont):
+        """log P(cont | prompt) per item; cont=() returns the next-token distribution summary."""
+        lp, extra = [], []
+        for b in range(0, len(enc_all), batch):
+            seqs = [e + list(cont[:-1]) for e in enc_all[b:b + batch]]
+            T = max(map(len, seqs))
+            ids = torch.full((len(seqs), T), tok.pad_token_id)
+            att = torch.zeros((len(seqs), T), dtype=torch.long)
+            for j, s in enumerate(seqs):
+                ids[j, :len(s)] = torch.tensor(s)
+                att[j, :len(s)] = 1
+            with torch.no_grad():
+                lg = model(input_ids=ids.cuda(), attention_mask=att.cuda()).logits
+            for j, e in enumerate(enc_all[b:b + batch]):
+                n = len(e)
+                if not cont:
+                    p = lg[j, n - 1].float().softmax(-1)
+                    extra.append({"p_im_end": float(p[im_end]), "p_eos": float(p[eos]),
+                                  "top_token": tok.decode([int(p.argmax())]),
+                                  "single": {s: float(p[i[0]]) for _, s, i in forms
+                                             if len(i) == 1}})
+                else:
+                    ls = lg[j, n - 1:n - 1 + len(cont)].float().log_softmax(-1)
+                    lp.append(float(ls[torch.arange(len(cont)), torch.tensor(cont)].sum()))
+        return lp if cont else extra
+
+    base = logp_of(())
+    p_form = {s: np.array([x["single"][s] for x in base]) for _, s, i in forms if len(i) == 1}
+    for _, s, i in forms:
+        if len(i) > 1:
+            p_form[s] = np.exp(np.array(logp_of(tuple(i))))
+    pc = sum(p_form[s] for w, s, _ in forms if w == "commit")
+    pab = sum(p_form[s] for w, s, _ in forms if w == "abstain")
+    p_abst = pab / (pc + pab)
+    df = pd.DataFrame({"item": item_ids, "fmt": fmt, "abstain_first": first,
+                       "p_commit": pc, "p_abstain_word": pab, "word_mass": pc + pab,
+                       "p_im_end": [x["p_im_end"] for x in base],
+                       "p_eos": [x["p_eos"] for x in base], "p_abstain": p_abst,
+                       "decision": np.where(p_abst > 0.5, "abstain", "commit"),
+                       "top_token": [x["top_token"] for x in base],
+                       **{f"p_form[{s}]": p_form[s] for _, s, _ in forms}})
+    if fmt == "plain":
+        df["ex_abstain"] = [by_item[i]["ex_abstain"] for i in item_ids]
+    df.to_parquet(src / f"phase2w_{fmt}_{tag}.parquet", index=False)
+    vol.commit()
+    return {"run": cfg["run"], "fmt": fmt, "n": len(df),
+            "word_mass": float(df.word_mass.mean()), "p_im_end": float(df.p_im_end.mean()),
+            "abstain_rate": float((p_abst > 0.5).mean()),
+            "forms": {s: i for _, s, i in forms}, "rendered_example": texts[0],
+            "rows": df.to_dict(orient="list")}
+
+
+def _pilot_items(n: int) -> list[int]:
+    """The first n items (run order) whose Phase 1 is clean at all four 7B stages."""
+    import pandas as pd
+    ok = None
+    for s in ("base", "sft", "dpo", "final"):
+        b = pd.read_parquet(HERE / "results" / f"s6_{s}" / "behaviour.parquet")
+        cur = b.loc[b.pos_ok.astype(bool), "item"].astype(int)
+        cur = set(cur) if ok is not None else list(cur)
+        ok = cur if ok is None else [i for i in ok if i in cur]
+    return ok[:n]
+
+
+@app.local_entrypoint()
+def phase2w(tag: str = "pilot", n: int = 200):
+    """Phase 2 with words, all cells in parallel: plain text for base/SFT/DPO/final, chat for
+    SFT/DPO/final. n > 0: the first n items clean at every stage; n = 0: each stage's clean items."""
+    import pandas as pd
+    cells = [(s, "plain") for s in ("base", "sft", "dpo", "final")] + \
+            [(s, "chat") for s in ("sft", "dpo", "final")]
+    common = _pilot_items(n) if n else None
+    calls = []
+    for s, fmt in cells:
+        cfg, items = _cfg_items(f"configs/s6_{s}.yaml")
+        items = items[:cfg["n_run_items"]]
+        if common is None:
+            b = pd.read_parquet(HERE / "results" / cfg["run"] / "behaviour.parquet")
+            ids = [int(i) for i in b.loc[b.pos_ok.astype(bool), "item"]]
+        else:
+            ids = common
+        calls.append((cfg, fmt, phase2w_fn.spawn(cfg, items, fmt, ids, tag)))
+    for cfg, fmt, c in calls:
+        r = c.get()
+        out = HERE / "results" / cfg["run"]
+        pd.DataFrame(r.pop("rows")).to_parquet(out / f"phase2w_{fmt}_{tag}.parquet", index=False)
+        (out / f"phase2w_{fmt}_{tag}_summary.json").write_text(json.dumps(r, indent=1))
+        print({k: v for k, v in r.items() if k not in ("rendered_example", "forms")}, flush=True)
+    print(r["forms"])
+    print(r["rendered_example"][-700:])
+
+
 @app.local_entrypoint()
 def stage(config: str):
     """§6 stage run for one checkpoint: Phase 1 (answer + 0-100 confidence, AC/PANL cached), then

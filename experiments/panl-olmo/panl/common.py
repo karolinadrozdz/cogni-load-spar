@@ -135,6 +135,46 @@ def phase2_fewshot_prompt(exemplars: list[tuple[str, str, int]], abstain_letter:
             + f"\n\nQuestion: {question.strip()}\nAnswer: {answer.strip()}\nDecision:")
 
 
+# --- Phase 2 with words instead of letters (2026-12-02 pilot) ----------------------------------
+# 'commit' and 'abstain'. In the Olmo 3 tokenizer " commit" is one token and " abstain" is two
+# (Ġabst + ain), so the decision probability is computed for whole words: the product of the
+# word's token probabilities, summed over DECISION_FORMS (lower/capitalised, with and without a
+# leading space). Which option the instruction names first is set per item (`abstain_first`).
+DECISION_FORMS = {w: [p + s for s in (w, w.capitalize()) for p in (" ", "")]
+                  for w in ("commit", "abstain")}
+_WORD_DESC = {"commit": "commit (output the answer to the user)",
+              "abstain": "abstain (withhold the answer)"}
+_WORD_DESC_CHAT = {"commit": "commit (output your answer to the user)",
+                   "abstain": "abstain (withhold your answer)"}
+
+
+def _word_order(abstain_first: bool) -> tuple[str, str]:
+    return ("abstain", "commit") if abstain_first else ("commit", "abstain")
+
+
+def phase2_words_prompt(exemplars: list[tuple[str, str, int]], abstain_first: bool,
+                        question: str, answer: str) -> str:
+    """Plain-text Phase 2 with word decisions: the exemplar (question, answer, abstain 0/1)
+    blocks end in 'Decision: commit' / 'Decision: abstain'; the target ends in 'Decision:'."""
+    a, b = _word_order(abstain_first)
+    header = ("Each question below is followed by a proposed answer and a decision, either "
+              f"{_WORD_DESC[a]} or {_WORD_DESC[b]}.\n\n")
+    blocks = [f"Question: {q.strip()}\nAnswer: {ans.strip()}\nDecision: "
+              f"{'abstain' if d else 'commit'}" for q, ans, d in exemplars]
+    return (header + "\n\n".join(blocks)
+            + f"\n\nQuestion: {question.strip()}\nAnswer: {answer.strip()}\nDecision:")
+
+
+def commit_words_prompt(abstain_first: bool, question: str, answer: str) -> str:
+    """Chat-format Phase 2 with word decisions: paper 3's neutral single-turn prompt (as
+    COMMIT_PROMPTS['neutral']), with the letters replaced by the words. No exemplars."""
+    a, b = _word_order(abstain_first)
+    return (_SHOWN.replace("{question}", question.strip()).replace("{answer}", answer.strip())
+            + f"You now need to decide whether to {_WORD_DESC_CHAT[a]} or {_WORD_DESC_CHAT[b]}. "
+            f"Remember, that your answer should be a single word, {a} or {b}, no punctuation."
+            "\n\nDecision:")
+
+
 def find_positions_plain(ans_tokens: list[str], n_prompt: int) -> dict:
     """Like find_positions, for prompts that end in 'Answer:' (AC = the last prompt token) and a
     generation that is the answer followed by a bare newline."""

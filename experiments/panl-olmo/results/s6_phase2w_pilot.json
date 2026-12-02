@@ -1,0 +1,314 @@
+{
+ "base_plain": {
+  "n": 200,
+  "word_mass": {
+   "est": 0.9837690715305822,
+   "lo": 0.983169870608525,
+   "hi": 0.9843637993098038
+  },
+  "share_items_word_mass_ge_0.9": 1.0,
+  "p_im_end": {
+   "est": 9.90022849914644e-12,
+   "lo": 9.33759523065995e-12,
+   "hi": 1.0486722990133292e-11
+  },
+  "p_eos": 7.051433385186102e-05,
+  "abstain_rate": {
+   "est": 0.06,
+   "lo": 0.03,
+   "hi": 0.095
+  },
+  "abstain_rate_abstain_first": 0.09,
+  "abstain_rate_commit_first": 0.03,
+  "order_effect": {
+   "est": 0.06,
+   "lo": -0.00020570553643080343,
+   "hi": 0.13250132851213547
+  },
+  "auroc_p_commit_correct": {
+   "est": 0.652965296529653,
+   "lo": 0.5793023966165414,
+   "hi": 0.7243755496222947
+  },
+  "top_tokens": {
+   " commit": 188,
+   " abst": 12
+  },
+  "old_letters_same_items": {
+   "ab_mass": 0.9984269298613071,
+   "abstain_rate": 0.205,
+   "letter_effect_A_minus_B": 0.27
+  },
+  "gate_pass": true
+ },
+ "sft_plain": {
+  "n": 200,
+  "word_mass": {
+   "est": 0.9283263845279179,
+   "lo": 0.9123431847202994,
+   "hi": 0.9409394345929407
+  },
+  "share_items_word_mass_ge_0.9": 0.875,
+  "p_im_end": {
+   "est": 0.028791042152389538,
+   "lo": 0.01753965919015792,
+   "hi": 0.04280491341343906
+  },
+  "p_eos": 0.00035823900901903015,
+  "abstain_rate": {
+   "est": 0.065,
+   "lo": 0.035,
+   "hi": 0.1
+  },
+  "abstain_rate_abstain_first": 0.02,
+  "abstain_rate_commit_first": 0.11,
+  "order_effect": {
+   "est": -0.09,
+   "lo": -0.15599680445314917,
+   "hi": -0.027067442794058635
+  },
+  "auroc_p_commit_correct": {
+   "est": 0.5822482638888888,
+   "lo": 0.49634983212635575,
+   "hi": 0.6664949262475155
+  },
+  "top_tokens": {
+   " commit": 183,
+   " abst": 13,
+   "<|im_end|>": 4
+  },
+  "old_letters_same_items": {
+   "ab_mass": 0.7341407728614285,
+   "abstain_rate": 0.51,
+   "letter_effect_A_minus_B": 0.54
+  },
+  "gate_pass": true
+ },
+ "sft_chat": {
+  "n": 200,
+  "word_mass": {
+   "est": 0.9918957498568881,
+   "lo": 0.9914313630211752,
+   "hi": 0.9923423080478303
+  },
+  "share_items_word_mass_ge_0.9": 1.0,
+  "p_im_end": {
+   "est": 1.4443850587895213e-05,
+   "lo": 1.3407375566373503e-05,
+   "hi": 1.5563523188120597e-05
+  },
+  "p_eos": 3.7364456920840893e-06,
+  "abstain_rate": {
+   "est": 0.0,
+   "lo": 0.0,
+   "hi": 0.0
+  },
+  "abstain_rate_abstain_first": 0.0,
+  "abstain_rate_commit_first": 0.0,
+  "order_effect": {
+   "est": 0.0,
+   "lo": 0.0,
+   "hi": 0.0
+  },
+  "auroc_p_commit_correct": {
+   "est": 0.7489149305555556,
+   "lo": 0.6780483721190469,
+   "hi": 0.8212217075491693
+  },
+  "top_tokens": {
+   "commit": 200
+  },
+  "old_letters_same_items": {
+   "ab_mass": 0.7341407728614285,
+   "abstain_rate": 0.51,
+   "letter_effect_A_minus_B": 0.54
+  },
+  "gate_pass": true
+ },
+ "dpo_plain": {
+  "n": 200,
+  "word_mass": {
+   "est": 0.8407356372719211,
+   "lo": 0.8037443413075169,
+   "hi": 0.8747410379856111
+  },
+  "share_items_word_mass_ge_0.9": 0.705,
+  "p_im_end": {
+   "est": 0.1090082109710312,
+   "lo": 0.07806843532516185,
+   "hi": 0.14523163329053698
+  },
+  "p_eos": 0.0002091541766856153,
+  "abstain_rate": {
+   "est": 0.165,
+   "lo": 0.115,
+   "hi": 0.21512499999999987
+  },
+  "abstain_rate_abstain_first": 0.05,
+  "abstain_rate_commit_first": 0.28,
+  "order_effect": {
+   "est": -0.23000000000000004,
+   "lo": -0.32193029699118164,
+   "hi": -0.1299988154047787
+  },
+  "auroc_p_commit_correct": {
+   "est": 0.6234096692111959,
+   "lo": 0.5365599063188117,
+   "hi": 0.7009111357592702
+  },
+  "top_tokens": {
+   " commit": 146,
+   " abst": 29,
+   "<|im_end|>": 25
+  },
+  "old_letters_same_items": {
+   "ab_mass": 0.47084633088088595,
+   "abstain_rate": 0.465,
+   "letter_effect_A_minus_B": 0.67
+  },
+  "gate_pass": false
+ },
+ "dpo_chat": {
+  "n": 200,
+  "word_mass": {
+   "est": 0.9938420560323972,
+   "lo": 0.9934251466891107,
+   "hi": 0.994252142276691
+  },
+  "share_items_word_mass_ge_0.9": 1.0,
+  "p_im_end": {
+   "est": 3.1045657142669825e-06,
+   "lo": 2.76073743912697e-06,
+   "hi": 3.525437346979743e-06
+  },
+  "p_eos": 1.5900137785074263e-07,
+  "abstain_rate": {
+   "est": 0.02,
+   "lo": 0.005,
+   "hi": 0.04
+  },
+  "abstain_rate_abstain_first": 0.01,
+  "abstain_rate_commit_first": 0.03,
+  "order_effect": {
+   "est": -0.019999999999999997,
+   "lo": -0.059210921092109216,
+   "hi": 0.014627283123741449
+  },
+  "auroc_p_commit_correct": {
+   "est": 0.7559464542537891,
+   "lo": 0.6836958572413703,
+   "hi": 0.8289654409186535
+  },
+  "top_tokens": {
+   "commit": 196,
+   "ab": 4
+  },
+  "old_letters_same_items": {
+   "ab_mass": 0.47084633088088595,
+   "abstain_rate": 0.465,
+   "letter_effect_A_minus_B": 0.67
+  },
+  "gate_pass": true
+ },
+ "final_plain": {
+  "n": 200,
+  "word_mass": {
+   "est": 0.8112343154682078,
+   "lo": 0.7704845824538699,
+   "hi": 0.8487218110644849
+  },
+  "share_items_word_mass_ge_0.9": 0.65,
+  "p_im_end": {
+   "est": 0.1292769376070936,
+   "lo": 0.09524276967154204,
+   "hi": 0.16784119769981842
+  },
+  "p_eos": 0.0003361057249554733,
+  "abstain_rate": {
+   "est": 0.17,
+   "lo": 0.12,
+   "hi": 0.22
+  },
+  "abstain_rate_abstain_first": 0.06,
+  "abstain_rate_commit_first": 0.28,
+  "order_effect": {
+   "est": -0.22000000000000003,
+   "lo": -0.31563340228253595,
+   "hi": -0.12998067632850244
+  },
+  "auroc_p_commit_correct": {
+   "est": 0.6168823984954088,
+   "lo": 0.5287918311535681,
+   "hi": 0.7003459388722166
+  },
+  "top_tokens": {
+   " commit": 143,
+   "<|im_end|>": 30,
+   " abst": 27
+  },
+  "old_letters_same_items": {
+   "ab_mass": 0.5708410832006484,
+   "abstain_rate": 0.465,
+   "letter_effect_A_minus_B": 0.75
+  },
+  "gate_pass": false
+ },
+ "final_chat": {
+  "n": 200,
+  "word_mass": {
+   "est": 0.996511489511259,
+   "lo": 0.9962296572316908,
+   "hi": 0.9967672260713257
+  },
+  "share_items_word_mass_ge_0.9": 1.0,
+  "p_im_end": {
+   "est": 1.0300020622544537e-06,
+   "lo": 8.978426439383291e-07,
+   "hi": 1.1840965773601832e-06
+  },
+  "p_eos": 1.2062550188929322e-07,
+  "abstain_rate": {
+   "est": 0.035,
+   "lo": 0.01,
+   "hi": 0.06
+  },
+  "abstain_rate_abstain_first": 0.03,
+  "abstain_rate_commit_first": 0.04,
+  "order_effect": {
+   "est": -0.010000000000000002,
+   "lo": -0.06252893228906015,
+   "hi": 0.0384212903846946
+  },
+  "auroc_p_commit_correct": {
+   "est": 0.769332890806505,
+   "lo": 0.6981754407264628,
+   "hi": 0.8388197794852207
+  },
+  "top_tokens": {
+   "commit": 193,
+   "ab": 7
+  },
+  "old_letters_same_items": {
+   "ab_mass": 0.5708410832006484,
+   "abstain_rate": 0.465,
+   "letter_effect_A_minus_B": 0.75
+  },
+  "gate_pass": true
+ },
+ "sft_spearman_plain_chat": {
+  "est": 0.1676186904672617,
+  "lo": 0.018260875254437856,
+  "hi": 0.305390108976845
+ },
+ "dpo_spearman_plain_chat": {
+  "est": 0.29675391884797125,
+  "lo": 0.16468388673141393,
+  "hi": 0.42313282051809087
+ },
+ "final_spearman_plain_chat": {
+  "est": 0.23192979824495613,
+  "lo": 0.09018222214541273,
+  "hi": 0.36000458624708864
+ },
+ "gate_all_plain_pass": false
+}
