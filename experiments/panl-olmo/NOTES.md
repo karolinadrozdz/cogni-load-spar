@@ -127,6 +127,15 @@ Each entry: what the brief assumed, what we found, how we found it.
   abstention rate depends on the labels at every stage, so only the ranking is usable.
 - Plain vs chat P(abstain) correlate only 0.17-0.30 (Spearman) at SFT/DPO/final.
 
+## §6 decision with words (results/s6_phase2w.md)
+
+- Few-shot text in the chat user turn, with `Decision:` opening the reply, keeps 0.94-0.98 of the
+  probability on the two words. It is the primary Phase 2 for SFT/DPO/final; base is plain text.
+- **The base -> SFT step is confounded with format.** On the same SFT model, plain vs chat Phase 2
+  changes PANL's decision gain by +0.18 R², more than the base -> SFT step. In the same format
+  (plain), the gain falls from base to SFT. Only SFT -> DPO is a clean within-format increase.
+- Base copies the exemplar decisions heavily (57% of ranked P(abstain)), so its baseline R² is high.
+
 ## Grader
 
 - Strict normalized exact match (TriviaQA's official normalisation) misses partial-name answers,

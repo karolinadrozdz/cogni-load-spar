@@ -67,7 +67,13 @@ python analyze_phase2w.py --tag pilot                     # -> results/s6_phase2
 modal run panl_modal.py::phase2w --tag full --n 0 --cells base:plain,sft:chatfs,dpo:chatfs,final:chatfs,sft:chat,dpo:chat,final:chat
 python analyze_stage.py configs/s6_base.yaml words_plain  # likewise <stage> words_chatfs / words_chat
 python analyze_ref_letters.py configs/minimal.yaml        # earlier chat-letters run, same metrics
+modal run panl_modal.py::phase2w --tag full --n 0 --cells sft:plain   # same-format check
+python analyze_stage.py configs/s6_sft.yaml words_plain
 python summarize_phase2w.py                               # -> results/s6_phase2w.json, figures/s6_gains_words
+for c in "base words_plain" "sft words_plain" "sft words_chatfs" "dpo words_chatfs" "final words_chatfs"; do
+  python analyze_stage.py configs/s6_${c% *}.yaml ${c#* } preds   # OOF predictions at the stored best layers
+done
+python stage_diffs.py                                     # paired stage differences -> results/s6_stage_diffs.json
 ```
 
 Probes use 5-fold CV grouped by question (TriviaQA repeats questions), and CIs bootstrap over questions.

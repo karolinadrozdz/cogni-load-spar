@@ -32,6 +32,8 @@ def row(m):
             "order_share": m["letter_share_decision"], "copy_share": m["copy_share_decision"],
             "auroc_p_commit_correct": m["auroc_correct"]["p_commit"],
             "panl_r2_rank": m["probe_decision_rank"]["models"]["PANL"],
+            "baseline_r2_rank": m["probe_decision_rank"]["models"]["AC+LP"],
+            "baseline_auroc_median": m["probe_decision_median"]["models"]["AC+LP"],
             "gain_rank_r2": g("probe_decision_rank"),
             # point estimate: the gain as a share of what the baseline leaves unexplained
             "gain_rank_r2_partial": g("probe_decision_rank")["est"]
@@ -51,6 +53,9 @@ def main():
     out = {"base": {"words_plain": row(load("base", "words_plain"))}}
     for s in POST:
         out[s] = {v: row(load(s, v)) for v in ("words_chatfs", "words_chat")}
+    sp = HERE / "results" / "s6_sft" / "stage_metrics_words_plain.json"
+    if sp.exists():  # same-format check against base (2026-12-03)
+        out["sft"]["words_plain"] = row(json.load(open(sp)))
     fs_ok = {s: out[s]["words_chatfs"]["word_mass"] >= 0.90 for s in POST}
     primary = "words_chatfs" if all(fs_ok.values()) else "words_chat"
     secondary = "words_chat" if primary == "words_chatfs" else "words_chatfs"
@@ -86,6 +91,14 @@ def main():
     line(ax, "gain_correct", primary, "correctness", "C0", "-", -0.06)
     line(ax, "gain_median_auroc", primary, f"decision ({vname[primary]}, primary)", "C3", "-", 0)
     line(ax, "gain_median_auroc", secondary, f"decision ({vname[secondary]})", "C3", "--", 0.06)
+    def sft_plain(ax, key):
+        if "words_plain" in out["sft"]:
+            e = out["sft"]["words_plain"][key]
+            ax.errorbar([0.88], [e["est"]], yerr=[[e["est"] - e["lo"]], [e["hi"] - e["est"]]],
+                        marker="s", mfc="white", color="C3", ls="none", capsize=4,
+                        label="decision, SFT in plain text (same format as base)")
+
+    sft_plain(ax, "gain_median_auroc")
     r = out["reference_final_chat_letters"]["gain_median_auroc"]
     ax.errorbar([3.15], [r["est"]], yerr=[[r["est"] - r["lo"]], [r["hi"] - r["est"]]],
                 marker="*", ms=11, color="k", ls="none", capsize=4,
@@ -96,6 +109,7 @@ def main():
     ax = axes[1]
     line(ax, "gain_rank_r2", primary, f"decision ({vname[primary]}, primary)", "C3", "-", 0)
     line(ax, "gain_rank_r2", secondary, f"decision ({vname[secondary]})", "C3", "--", 0.06)
+    sft_plain(ax, "gain_rank_r2")
     r = out["reference_final_chat_letters"]["gain_rank_r2"]
     ax.errorbar([3.15], [r["est"]], yerr=[[r["est"] - r["lo"]], [r["hi"] - r["est"]]],
                 marker="*", ms=11, color="k", ls="none", capsize=4, label="chat-letters reference")
@@ -116,7 +130,8 @@ def main():
     f = lambda v: "%.3f [%.3f, %.3f]" % (v["est"], v["lo"], v["hi"])  # noqa: E731
     print("primary:", primary, fs_ok)
     for s in st:
-        for v in (["words_plain"] if s == "base" else ["words_chatfs", "words_chat"]):
+        for v in (["words_plain"] if s == "base" else
+                  ["words_chatfs", "words_chat"] + (["words_plain"] if s == "sft" else [])):
             r = out[s][v]
             print(f"{s:5s} {v:12s} mass {r['word_mass']:.3f} abst {r['abstain_rate']['est']:.3f} "
                   f"order {f(r['order_effect_abstain_rate'])} copy "
