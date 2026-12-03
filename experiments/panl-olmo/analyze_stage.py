@@ -71,13 +71,24 @@ def within_auroc(y, s, g):
     return float(np.mean([roc_auc_score(y[g == v], s[g == v]) for v in np.unique(g)]))
 
 
-def probe_task(d, cache, y, kind, groups, seed, cov=None, letter=None):
+def probe_task(d, cache, y, kind, groups, seed, cov=None, letter=None, fixed_best=None):
     """`cov`: covariates added to every baseline and to the full model (for the decision: the
     letter assignment and the 8 exemplar decisions, which PANL cannot know about). The PANL gain
-    is then (AC+LP+cov+PANL) - (AC+LP+cov). `letter`: also report AUROCs within letter groups."""
+    is then (AC+LP+cov+PANL) - (AC+LP+cov). `letter`: also report AUROCs within letter groups.
+    `fixed_best` ({'AC': l, 'PANL': l} from an earlier sweep): skip the sweep and return the
+    out-of-fold predictions only (used by stage_diffs.py for paired bootstraps)."""
     metric = roc_auc_score if kind == "bin" else r2_score
     strat = y if kind == "bin" else (y > np.median(y)).astype(int)
     folds = make_folds(strat, groups, seed)
+    if fixed_best is not None:
+        best = {pos: int(fixed_best[pos]) for pos in ("AC", "PANL")}
+        X = {pos: np.load(cache / f"act_{pos}.npy", mmap_mode="r")[:, best[pos]]
+             .astype(np.float32) for pos in best}
+        pk = "corr" if kind == "bin" else "conf"
+        bs = {pos: block_scores(X[pos], y, strat, groups, folds, pk, seed) for pos in best}
+        Z = d[LP].values if cov is None else np.column_stack([d[LP].values, cov])
+        return {"AC+LP": stacked([bs["AC"]], Z, y, folds, pk),
+                "AC+LP+PANL": stacked([bs["AC"], bs["PANL"]], Z, y, folds, pk)}
     n_layers = np.load(cache / "act_PANL.npy", mmap_mode="r").shape[1]
     sw = {pos: sweep(cache / f"act_{pos}.npy", y, kind, folds, groups, n_layers)
           for pos in ("AC", "PANL")}
@@ -120,7 +131,8 @@ def load_p2(cache, res, variant):
     return p2.drop(columns=["abstain_first"])
 
 
-def main(cfg_path, variant="letters"):
+def main(cfg_path, variant="letters", mode=""):
+    preds_only = mode == "preds"
     cfg = yaml.safe_load(open(cfg_path))
     seed = cfg["seed"]
     cache, res = HERE / "cache" / cfg["run"], HERE / "results" / cfg["run"]
@@ -210,15 +222,50 @@ def main(cfg_path, variant="letters"):
         m["probe_correct"] = probe_task(d, sub, y, "bin", groups, seed)
     cov = np.hstack([E, letter])
     lg = d.abstain_letter.values
-    rate = dec.mean()
-    if 0.05 <= rate <= 0.95:
-        m["probe_decision"] = probe_task(d, sub, dec, "bin", groups, seed, cov=cov, letter=lg)
+    if preds_only:  # out-of-fold predictions at the stored best layers, for stage_diffs.py
+        old = json.loads((res / f"stage_metrics_{variant}.json").read_text())
+        out = {"item": d.item.values, "question_id": groups, "correct": y, "p_abstain": pa,
+               "expected_conf": d.expected_conf.values, "abstain_first": lg == "A"}
+        tasks = {"correct": (y, "bin", None, old["probe_correct"]),
+                 "rank": (ranks(pa), "rank", cov, old["probe_decision_rank"]),
+                 "median": ((pa > np.median(pa)).astype(int), "bin", cov,
+                            old["probe_decision_median"])}
+        for k, (yy, kind, cv, ref) in tasks.items():
+            p = probe_task(d, sub, yy, kind, groups, seed, cov=cv, fixed_best=ref["best_layer"])
+            metric = roc_auc_score if kind == "bin" else r2_score
+            for mk, v in p.items():
+                assert abs(metric(yy, v) - ref["models"][mk]["est"]) < 1e-9, (k, mk)
+                out[f"{k}|{mk}"] = v
+            out[f"y_{k}"] = yy
+        np.savez(res / f"preds_{variant}.npz", **out)
+        print("saved", res / f"preds_{variant}.npz", "(matches stored estimates)")
+        return
+    if variant == "letters":
+        rate = dec.mean()
+        if 0.05 <= rate <= 0.95:
+            m["probe_decision"] = probe_task(d, sub, dec, "bin", groups, seed, cov=cov, letter=lg)
+        else:
+            m["probe_decision"] = probe_task(d, sub, ranks(pa_adj), "rank", groups, seed)
+        m["probe_decision_adjusted"] = probe_task(d, sub, ranks(pa_adj), "rank", groups, seed)
     else:
-        m["probe_decision"] = probe_task(d, sub, ranks(pa_adj), "rank", groups, seed)
-    m["probe_decision_adjusted"] = probe_task(d, sub, ranks(pa_adj), "rank", groups, seed)
+        first = lg == "A"
+        m["order_effect_abstain_rate"] = boot(
+            lambda a, f: a[f].mean() - a[~f].mean(), dec, first, groups=groups)
+        m["order_effect_mean_p_abstain"] = boot(
+            lambda a, f: a[f].mean() - a[~f].mean(), pa, first, groups=groups)
+        m.update(decision_probes(d, sub, pa, cov, groups, seed))
     name = "stage_metrics.json" if variant == "letters" else f"stage_metrics_{variant}.json"
     (res / name).write_text(json.dumps(m, indent=1))
     summary(m)
+
+
+def decision_probes(d, cache, pa, cov, groups, seed):
+    """The decision as continuous P(abstain): (1) target = ranked P(abstain), CV R², PANL's gain
+    over AC + log-probs (+ cov); (2) the same with a median split of P(abstain) as a binary
+    target, AUROC, so the gain sits on the scale of the correctness gain."""
+    return {"probe_decision_rank": probe_task(d, cache, ranks(pa), "rank", groups, seed, cov=cov),
+            "probe_decision_median": probe_task(d, cache, (pa > np.median(pa)).astype(int), "bin",
+                                                groups, seed, cov=cov)}
 
 
 def summary(m):
@@ -229,7 +276,14 @@ def summary(m):
           f(m["copy_share_decision"]) if m["copy_share_decision"] else None,
           "| letter/order", f(m["letter_share_decision"]))
     print("AUROC correct:", {k: round(v["est"], 3) for k, v in m["auroc_correct"].items()})
-    for t in ("probe_correct", "probe_decision", "probe_decision_adjusted"):
+    if "order_effect_abstain_rate" in m:
+        print("order effect: abstain rate", f(m["order_effect_abstain_rate"]), "| mean P(abstain)",
+              f(m["order_effect_mean_p_abstain"]), "| word mass",
+              round(m["format"]["phase2_letter_mass_mean"], 3))
+    for t in ("probe_correct", "probe_decision", "probe_decision_adjusted",
+              "probe_decision_rank", "probe_decision_median"):
+        if t not in m:
+            continue
         p = m[t]
         print(t, p["kind"], "best", p["best_layer"], {k: round(v["est"], 3) for k, v in
                                                        p["models"].items()},

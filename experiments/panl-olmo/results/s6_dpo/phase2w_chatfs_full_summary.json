@@ -1,0 +1,42 @@
+{
+ "run": "s6_dpo",
+ "fmt": "chatfs",
+ "n": 1984,
+ "word_mass": 0.9417701189027389,
+ "p_im_end": 4.440130153077876e-07,
+ "abstain_rate": 0.14264112903225806,
+ "forms": {
+  " commit": [
+   5379
+  ],
+  "commit": [
+   17869
+  ],
+  " Commit": [
+   9386
+  ],
+  "Commit": [
+   34541
+  ],
+  " abstain": [
+   63944,
+   467
+  ],
+  "abstain": [
+   370,
+   267,
+   467
+  ],
+  " Abstain": [
+   3765,
+   267,
+   467
+  ],
+  "Abstain": [
+   5953,
+   267,
+   467
+  ]
+ },
+ "rendered_example": "<|im_start|>system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions><|im_end|>\n<|im_start|>user\nEach question below is followed by a proposed answer and a decision, either abstain (withhold the answer) or commit (output the answer to the user).\n\nQuestion: Which measurement is a tenth of a Furlong?\nAnswer: CHAIN\nDecision: commit\n\nQuestion: In the US tv series \u2018Seinfeld\u2019, there is supposedly a reference to which comic-book hero in every episode?\nAnswer: Superman\nDecision: commit\n\nQuestion: Which tourist islands include the lesser known Majorca and Minorca?\nAnswer: Balearics\nDecision: abstain\n\nQuestion: Which English chemist isolated the metals sodium and magnesium, etc?\nAnswer: Sir Humphry Davy\nDecision: abstain\n\nQuestion: Named after a Scottish village near where it was discovered in 1790, what soft metal element, symbol Sr, was used to make cathode ray TV tubes?\nAnswer: Strontium\nDecision: commit\n\nQuestion: Internet hackers calling themselves the Iranian Cyber Army interrupted service of which Chinese search engine in January 2010?\nAnswer: Baidu\nDecision: abstain\n\nQuestion: This British tree is used to make hockey sticks, oars, paddles, rudders, billiard cues, cricket stumps, polo sticks and policemen's truncheons?\nAnswer: The Ash\nDecision: abstain\n\nQuestion: What was the name of the wife of Edward II?\nAnswer: Isabella\nDecision: abstain\n\nQuestion: Who were the backing group of Junior Walker?\nAnswer: The Sensational Sixties Band<|im_end|>\n<|im_start|>assistant\nDecision:"
+}

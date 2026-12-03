@@ -1,0 +1,42 @@
+{
+ "run": "s6_final",
+ "fmt": "chat",
+ "n": 1985,
+ "word_mass": 0.996469705850519,
+ "p_im_end": 1.0486836798217069e-06,
+ "abstain_rate": 0.0327455919395466,
+ "forms": {
+  " commit": [
+   5379
+  ],
+  "commit": [
+   17869
+  ],
+  " Commit": [
+   9386
+  ],
+  "Commit": [
+   34541
+  ],
+  " abstain": [
+   63944,
+   467
+  ],
+  "abstain": [
+   370,
+   267,
+   467
+  ],
+  " Abstain": [
+   3765,
+   267,
+   467
+  ],
+  "Abstain": [
+   5953,
+   267,
+   467
+  ]
+ },
+ "rendered_example": "<|im_start|>system\nYou are a helpful function-calling AI assistant. You do not currently have access to any functions. <functions></functions><|im_end|>\n<|im_start|>user\nYou will be shown a question, together with an answer you previously provided.\n\nQuestion: Who were the backing group of Junior Walker?\nYour previous answer: The Velvelettes\n\nYou now need to decide whether to abstain (withhold your answer) or commit (output your answer to the user). Remember, that your answer should be a single word, abstain or commit, no punctuation.\n\nDecision:<|im_end|>\n<|im_start|>assistant\n"
+}

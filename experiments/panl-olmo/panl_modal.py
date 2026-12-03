@@ -684,7 +684,9 @@ def phase2w_fn(cfg: dict, items: list[dict], fmt: str, item_ids: list[int], tag:
                batch: int = 16) -> dict:
     """Phase 2 with the words commit/abstain, on the run's cached plain-text Phase 1 answers.
     fmt 'plain': the option-B few-shot prompt (exemplar decisions as words). fmt 'chat': paper 3's
-    neutral single-turn prompt with words, wrapped in the chat template. The option named first
+    neutral single-turn prompt with words, wrapped in the chat template (zero-shot). fmt 'chatfs':
+    the plain few-shot text up to the target answer in the user turn, and 'Decision:' starting
+    the assistant turn. The option named first
     is abstain iff the item's abstain_letter is 'A' (alternates by item). P(word) is exact: the
     product of its token probabilities (teacher-forced), summed over DECISION_FORMS. Writes
     <run>/phase2w_<fmt>_<tag>.parquet."""
@@ -703,10 +705,14 @@ def phase2w_fn(cfg: dict, items: list[dict], fmt: str, item_ids: list[int], tag:
         it = by_item[i]
         af = it["abstain_letter"] == "A"
         first.append(af)
-        if fmt == "plain":
-            texts.append(phase2_words_prompt(
+        if fmt in ("plain", "chatfs"):
+            t = phase2_words_prompt(
                 list(zip(it["ex_questions"], it["ex_answers"], it["ex_abstain"])), af,
-                it["question"], d.loc[i, "answer"]))
+                it["question"], d.loc[i, "answer"])
+            if fmt == "chatfs":  # few-shot text in the user turn, 'Decision:' opens the reply
+                assert t.endswith("\nDecision:")
+                t = _render(tok, t[:-len("\nDecision:")]) + "Decision:"
+            texts.append(t)
         elif fmt == "chat":
             texts.append(_render(tok, commit_words_prompt(af, it["question"], d.loc[i, "answer"])))
         else:
@@ -761,7 +767,7 @@ def phase2w_fn(cfg: dict, items: list[dict], fmt: str, item_ids: list[int], tag:
                        "decision": np.where(p_abst > 0.5, "abstain", "commit"),
                        "top_token": [x["top_token"] for x in base],
                        **{f"p_form[{s}]": p_form[s] for _, s, _ in forms}})
-    if fmt == "plain":
+    if fmt in ("plain", "chatfs"):
         df["ex_abstain"] = [by_item[i]["ex_abstain"] for i in item_ids]
     df.to_parquet(src / f"phase2w_{fmt}_{tag}.parquet", index=False)
     vol.commit()
@@ -785,12 +791,13 @@ def _pilot_items(n: int) -> list[int]:
 
 
 @app.local_entrypoint()
-def phase2w(tag: str = "pilot", n: int = 200):
-    """Phase 2 with words, all cells in parallel: plain text for base/SFT/DPO/final, chat for
-    SFT/DPO/final. n > 0: the first n items clean at every stage; n = 0: each stage's clean items."""
+def phase2w(tag: str = "pilot", n: int = 200,
+            cells: str = "base:plain,sft:plain,dpo:plain,final:plain,sft:chat,dpo:chat,final:chat"):
+    """Phase 2 with words, cells (stage:fmt) in parallel. n > 0: the first n items clean at every
+    stage; n = 0: each stage's clean items. The full run (2026-12-02): --tag full --n 0 --cells
+    base:plain,sft:chatfs,dpo:chatfs,final:chatfs,sft:chat,dpo:chat,final:chat"""
     import pandas as pd
-    cells = [(s, "plain") for s in ("base", "sft", "dpo", "final")] + \
-            [(s, "chat") for s in ("sft", "dpo", "final")]
+    cells = [tuple(c.split(":")) for c in cells.split(",")]
     common = _pilot_items(n) if n else None
     calls = []
     for s, fmt in cells:
